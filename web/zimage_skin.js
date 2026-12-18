@@ -68,7 +68,7 @@ const CONFIG = {
   width: 352,
   panelPad: 10,
   edgeGap: 2,
-  syncInterval: 300,
+  syncInterval: 1500,
   minDragMs: 1500,
   hideNative: true,
   paintNode: true,

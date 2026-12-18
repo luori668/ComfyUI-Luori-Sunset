@@ -35,7 +35,11 @@ const hook = () => {
     const node = String(detail.node != null ? detail.node : field(out, detail, "gallery_node"));
     const cls = node ? nodeClass(node) : "";
     if (cls && cls !== SAVER_CLASS) return;
-    PENDING.set(node + "|" + (text.slice(0, 48) || "auto") + "|" + PENDING.size, {
+    try {
+      if (auto && localStorage.getItem("luori_autosave") === "0") return;
+    } catch (e) { }
+    const pid = String((detail && detail.prompt_id) || "");
+    PENDING.set(node + "|" + pid + "|" + (text.slice(0, 48) || "auto"), {
       prompt: text,
       seed: field(out, detail, "gallery_seed"),
       source: field(out, detail, "gallery_source") || "手动存档",

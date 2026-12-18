@@ -10,7 +10,7 @@ const CONFIG = {
   hideNative: true,     
   paintNode: true,      
   glow: true,           
-  syncInterval: 400,    
+  syncInterval: 1500,    
 };
 
 const K2_MIN_PANEL_W = 240;
