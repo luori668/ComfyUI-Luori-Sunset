@@ -23,9 +23,10 @@
 
 词图库、Krea2、Z-image 面板巡检频率优化，减少卡顿
 
-原插件来自：「姚导插件 · 写真集」（ComfyUI Prompt Library）
+原插件来自：（ComfyUI Prompt Library）融合而来。
 
-git地址未知后续补充。
+**鸣谢** ‘始于心、衷于情’ 大佬的整理和收集。
+
 
 # 落日插件更新 · 2026-11-12
 
