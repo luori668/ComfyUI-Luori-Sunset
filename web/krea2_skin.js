@@ -299,7 +299,7 @@ const PART_SIZES = [500, 500, 500, 500, 500, 500, 500, 500, 491, 247, 247, 1662]
 const PART_TOTAL = PART_SIZES.reduce((a, b) => a + b, 0);
 
 
-const HZ1_SIZE = 13430;
+const HZ1_SIZE = 23047;
 const HZ2_SIZE = 391;
 const SFW_SIZE = 2462;
 const P19_SIZE = 7063;
