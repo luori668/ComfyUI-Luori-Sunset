@@ -253,10 +253,7 @@ const k2gHook = () => {
       const target = k2gFind(nodeId);
       if (!target) continue;
       const props = target.properties || {};
-      const autoStored = storeGet("luori_autosave", "");
-      const autoOn = autoStored === "0" || autoStored === "1"
-        ? autoStored === "1"
-        : (typeof props.__k2AutoSave === "boolean" ? props.__k2AutoSave : true);
+      const autoOn = typeof props.__k2AutoSave === "boolean" ? props.__k2AutoSave : true;
       if (!autoOn) continue;
       try {
         await api.fetchApi("/luori/k2/gallery", {
@@ -299,7 +296,9 @@ const PART_SIZES = [500, 500, 500, 500, 500, 500, 500, 500, 491, 247, 247, 1662]
 const PART_TOTAL = PART_SIZES.reduce((a, b) => a + b, 0);
 
 
-const HZ1_SIZE = 23047;
+const HZ1_SIZE = 23317;
+const CN_SIZE = 5501;
+const NSFW_SIZE = 1663;
 const HZ2_SIZE = 391;
 const SFW_SIZE = 2462;
 const P19_SIZE = 7063;
@@ -494,6 +493,8 @@ function injectCSS() {
   border:1px solid rgba(255,255,255,.14);background:rgba(0,0,0,.22);
   transition:color .18s,border-color .18s;}
 .k2-big.on .k2-count{color:#fff;border-color:rgba(255,255,255,.3);}
+.k2-misc-sub{font-size:8px;line-height:1.2;color:var(--dim);opacity:.85;white-space:nowrap;}
+.k2-big.on .k2-misc-sub{color:#fff;opacity:1;}
 
 .k2-big.k2-src.on{border-color:transparent;
   background:linear-gradient(115deg,var(--o),var(--p) 55%,var(--v));
@@ -1168,9 +1169,11 @@ function buildPanel(node) {
   const duo = el("div", "k2-duo");
   const bigCN = el("button", "k2-big k2-cn k2-th");
   bigCN.type = "button";
-  bigCN.title = "超强中文模式：追加 part-zc.json 的中文强化词库\n" +
-                "八选一：开这个会自动关掉 NSFW、KOOK、SFW、19+、大呲花、Krea2-Moss-Anima 和杂项(12 源)";
-  bigCN.append(el("span", "k2-sym", "ZH"), el("span", null, "超强中文模式"));
+  bigCN.title = "超强中文模式：追加 part-zc.json 的中文强化词库（共 " + CN_SIZE + " 条）\n" +
+                "八选一：开这个会自动关掉 NSFW、KOOK、SFW、19+、大呲花、Krea2-Moss-Anima 和测试(12 源)";
+  const cnTop = el("span", "k2-toprow");
+  cnTop.append(el("span", "k2-sym", "ZH"), el("span", "k2-count", CN_SIZE + " 条"));
+  bigCN.append(cnTop, el("span", null, "超强中文模式"));
   bigCN.onclick = () => {
     const next = !readW(node, W_NAME.cn, false);
     writeW(node, W_NAME.cn, next);
@@ -1180,9 +1183,11 @@ function buildPanel(node) {
 
   const bigNS = el("button", "k2-big k2-danger k2-th");
   bigNS.type = "button";
-  bigNS.title = "NSFW：追加 part13.json 词库\n" +
-                "八选一：开这个会自动关掉超强中文模式、KOOK、SFW、19+、大呲花、Krea2-Moss-Anima 和杂项(12 源)";
-  bigNS.append(el("span", "k2-sym", "18+"));
+  bigNS.title = "NSFW：追加 part13.json 词库（共 " + NSFW_SIZE + " 条）\n" +
+                "八选一：开这个会自动关掉超强中文模式、KOOK、SFW、19+、大呲花、Krea2-Moss-Anima 和测试(12 源)";
+  const nsTop = el("span", "k2-toprow");
+  nsTop.append(el("span", "k2-sym", "18+"), el("span", "k2-count", NSFW_SIZE + " 条"));
+  bigNS.append(nsTop);
   bigNS.onclick = () => {
     const next = !readW(node, W_NAME.nsfw, false);
     writeW(node, W_NAME.nsfw, next);
@@ -1193,7 +1198,7 @@ function buildPanel(node) {
   const bigKOOK = el("button", "k2-big k2-kook k2-th");
   bigKOOK.type = "button";
   bigKOOK.title = "KOOK：加载 part-hz2.json（共 " + HZ2_SIZE + " 条）\n" +
-                  "八选一：开这个会自动关掉超强中文模式、NSFW、SFW、19+、大呲花、Krea2-Moss-Anima 和杂项(12 源)";
+                  "八选一：开这个会自动关掉超强中文模式、NSFW、SFW、19+、大呲花、Krea2-Moss-Anima 和测试(12 源)";
   const kookTop = el("span", "k2-toprow");
   kookTop.append(el("span", "k2-sym", "KOOK"), el("span", "k2-count", HZ2_SIZE + " 条"));
   bigKOOK.append(kookTop);
@@ -1207,7 +1212,7 @@ function buildPanel(node) {
   const bigSFW = el("button", "k2-big k2-sfw k2-th");
   bigSFW.type = "button";
   bigSFW.title = "SFW：加载 part-sfw.json（共 " + SFW_SIZE + " 条，桌面 SFW2300 词库）\n" +
-                 "八选一：开这个会自动关掉超强中文模式、NSFW、KOOK、19+、大呲花、Krea2-Moss-Anima 和杂项(12 源)";
+                 "八选一：开这个会自动关掉超强中文模式、NSFW、KOOK、19+、大呲花、Krea2-Moss-Anima 和测试(12 源)";
   const sfwTop = el("span", "k2-toprow");
   sfwTop.append(el("span", "k2-sym", "SFW"), el("span", "k2-count", SFW_SIZE + " 条"));
   bigSFW.append(sfwTop);
@@ -1221,7 +1226,7 @@ function buildPanel(node) {
   const big19 = el("button", "k2-big k2-p19 k2-th");
   big19.type = "button";
   big19.title = "19+：加载 part-19.json（共 " + P19_SIZE + " 条，Bunny 三包合一）\n" +
-                "八选一：开这个会自动关掉超强中文模式、NSFW、KOOK、SFW、大呲花、Krea2-Moss-Anima 和杂项(12 源)";
+                "八选一：开这个会自动关掉超强中文模式、NSFW、KOOK、SFW、大呲花、Krea2-Moss-Anima 和测试(12 源)";
   const p19Top = el("span", "k2-toprow");
   p19Top.append(el("span", "k2-sym", "19+"), el("span", "k2-count", P19_SIZE + " 条"));
   big19.append(p19Top);
@@ -1235,15 +1240,15 @@ function buildPanel(node) {
   const bigMisc = el("button", "k2-big k2-src k2-th");
   bigMisc.type = "button";
   bigMisc.title =
-    `杂项 = 12 个词库合一（part01..part12.json，共 ${PART_TOTAL} 条）\n` +
+    `测试 = 12 个词库合一（part01..part12.json，共 ${PART_TOTAL} 条）\n` +
     `开启后：single 模式从这 ${PART_COUNT} 个词库里随机抽 1 条；` +
     `concat 模式这 ${PART_COUNT} 个词库各抽 1 条再拼接。\n` +
     `点一下 = 12 个全开；再点一下 = 全关。单独挑词库请展开下面的「细分 12 源」。\n` +
     `八选一：开这个会自动关掉超强中文模式、NSFW、KOOK、SFW、19+、大呲花和 Krea2-Moss-Anima`;
-  const mMiscBadge = el("span", "k2-badge", `0 / ${PART_COUNT}`);
+  const mMiscBadge = el("span", "k2-misc-sub", `0 / ${PART_COUNT}`);
   const miscTop = el("span", "k2-toprow");
-  miscTop.append(el("span", "k2-sym", "MISC"), mMiscBadge);
-  bigMisc.append(miscTop);
+  miscTop.append(el("span", "k2-sym", "测试"), el("span", "k2-count", PART_TOTAL + " 条"));
+  bigMisc.append(miscTop, mMiscBadge);
   bigMisc.onclick = () => {
     const next = miscState(node) !== "all";
     for (let i = 1; i <= PART_COUNT; i++) writeW(node, partName(i), next);
@@ -1254,7 +1259,7 @@ function buildPanel(node) {
   const bigHZ1 = el("button", "k2-big k2-hz k2-half");
   bigHZ1.type = "button";
   bigHZ1.title = "大呲花提示词汇总（纯抽卡模式）：加载 part-hz1.json（共 " + HZ1_SIZE + " 条）\n" +
-                 "八选一：开这个会自动关掉超强中文模式、NSFW、KOOK、SFW、19+、Krea2-Moss-Anima 和杂项(12 源)";
+                 "八选一：开这个会自动关掉超强中文模式、NSFW、KOOK、SFW、19+、Krea2-Moss-Anima 和测试(12 源)";
   const dzTop = el("span", "k2-toprow");
   dzTop.append(el("span", "k2-sym", "大呲花"), el("span", "k2-count", HZ1_SIZE + " 条"));
   bigHZ1.append(dzTop);
@@ -1268,7 +1273,7 @@ function buildPanel(node) {
   const bigMoss = el("button", "k2-big k2-moss k2-half");
   bigMoss.type = "button";
   bigMoss.title = "Krea2-Moss-Anima：加载 part-moss-anima.json（共 " + MOSS_SIZE + " 条美化提示词）\n" +
-                  "八选一：开这个会自动关掉超强中文模式、NSFW、KOOK、SFW、19+、大呲花和杂项(12 源)";
+                  "八选一：开这个会自动关掉超强中文模式、NSFW、KOOK、SFW、19+、大呲花和测试(12 源)";
   const mossTop = el("span", "k2-toprow");
   mossTop.append(el("span", "k2-sym", "Krea2-Moss-Anima"));
   bigMoss.append(mossTop, el("span", "k2-count", MOSS_SIZE + " 条"));
@@ -1508,20 +1513,19 @@ function buildPanel(node) {
   advBody.appendChild(fAuto);
 
   function paintAdv() {
-    const strict = readW(node, "严格单图", true);
+    const strict = readW(node, "严格单图", false);
     stOn.classList.toggle("on", !!strict);
     stOff.classList.toggle("on", !strict);
     const props = node.properties || {};
-    const autoStored = storeGet("luori_autosave", "");
     let auto;
-    if (autoStored === "0" || autoStored === "1") {
-      auto = autoStored === "1";
-    } else if (typeof props.__k2AutoSave === "boolean") {
+    if (typeof props.__k2AutoSave === "boolean") {
       auto = props.__k2AutoSave;
-      storeSet("luori_autosave", auto ? "1" : "0");
     } else {
       auto = true;
+      if (!node.properties) node.properties = {};
+      node.properties.__k2AutoSave = true;
     }
+    storeSet("luori_autosave", auto ? "1" : "0");
     auOn.classList.toggle("on", auto);
     auOff.classList.toggle("on", !auto);
   }
@@ -2642,12 +2646,12 @@ function buildPanel(node) {
       chipMode.className = "k2-chip k2-zero";
     } else if (mode === "concat") {
       chipMode.textContent = onlyMisc
-        ? `杂项 · ${PART_COUNT} 源各抽 1 条 → 拼接`
+        ? `测试 · ${PART_COUNT} 源各抽 1 条 → 拼接`
         : `${n} 个词库各抽 1 条 → 拼接`;
       chipMode.className = "k2-chip k2-hot";
     } else {
       chipMode.textContent = onlyMisc
-        ? `杂项 · ${PART_COUNT} 源里随机抽 1 条`
+        ? `测试 · ${PART_COUNT} 源里随机抽 1 条`
         : `从 ${n} 个词库中随机抽 1 条`;
       chipMode.className = "k2-chip k2-hot";
     }

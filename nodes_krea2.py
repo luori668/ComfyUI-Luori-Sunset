@@ -117,7 +117,7 @@ class Krea2PromptPicker:
             "SFW词库": ("BOOLEAN", {"default": False, "hidden": True}),
             "19+词库": ("BOOLEAN", {"default": False, "hidden": True}),
             "Krea2-Moss-Anima词库": ("BOOLEAN", {"default": False, "hidden": True}),
-            "严格单图": ("BOOLEAN", {"default": True, "hidden": True}),
+            "严格单图": ("BOOLEAN", {"default": False, "hidden": True}),
             "使用提示": ("STRING", {
                 "default": "提示：开关互斥，多开无效（包括中文模式）此处勿动。",
                 "multiline": True,
@@ -142,7 +142,7 @@ class Krea2PromptPicker:
     def pick(self, prompt_dir, seed, mode, separator, **kw):
         used_seed = int(seed) if seed else random.SystemRandom().randrange(1, 0xFFFFFFFFFFFFFFFF)
         rng = random.Random(used_seed)
-        if kw.get("严格单图", True):
+        if kw.get("严格单图", False):
             total, hits = count_savers()
             if total > 1:
                 names = "、".join("%s(%s)" % (node_id, ctype) for node_id, ctype in hits)
