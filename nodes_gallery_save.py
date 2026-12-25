@@ -1,6 +1,8 @@
 class LuoriGallerySaver:
 
-    DESCRIPTION = "接在保存图像后面，留空自动读取本次出图的提示词，连成图与全部生成参数一起存进落日词图库。"
+    DEV_ONLY = True
+
+    DESCRIPTION = "已从节点菜单隐藏（兼容旧工作流，功能保留）。留空跟随后端自动收图，手填提示词可覆盖本次入库的提示词。"
 
     @classmethod
     def INPUT_TYPES(cls):

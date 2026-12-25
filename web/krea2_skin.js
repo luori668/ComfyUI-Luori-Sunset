@@ -217,62 +217,6 @@ const PART_COUNT = 12;
 const partName = (i) => `提示词${i}`;
 
 const DRAW_MAP = new Map();
-const K2G_PENDING = new Map();
-let k2gHooked = false;
-
-const k2gFind = (id) => {
-  try {
-    if (app.graph && typeof app.graph.getNodeById === "function") return app.graph.getNodeById(id);
-    const list = (app.graph && app.graph._nodes) || [];
-    return list.find((n) => n.id === id) || null;
-  } catch (e) {
-    return null;
-  }
-};
-
-const k2gHook = () => {
-  if (k2gHooked) return;
-  k2gHooked = true;
-  const drop = () => { K2G_PENDING.clear(); };
-  api.addEventListener("execution_error", drop);
-  api.addEventListener("execution_interrupted", drop);
-  api.addEventListener("execution_success", async (ev) => {
-    const pid = ev && ev.detail && ev.detail.prompt_id;
-    if (!pid || !K2G_PENDING.size) return;
-    const now = Date.now();
-    const jobs = [];
-    for (const [nodeId, draw] of K2G_PENDING.entries()) {
-      K2G_PENDING.delete(nodeId);
-      if (draw.at && now - draw.at > 600000) continue;
-      jobs.push([nodeId, draw]);
-    }
-    if (!jobs.length) return;
-    for (const pair of jobs) {
-      const nodeId = pair[0];
-      const draw = pair[1];
-      const target = k2gFind(nodeId);
-      if (!target) continue;
-      const props = target.properties || {};
-      const autoOn = typeof props.__k2AutoSave === "boolean" ? props.__k2AutoSave : true;
-      if (!autoOn) continue;
-      try {
-        await api.fetchApi("/luori/k2/gallery", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            prompt: draw.prompt,
-            seed: draw.seed,
-            source: draw.source,
-            rarity: draw.rarity,
-            prompt_id: pid,
-            require_image: true,
-            node_id: nodeId,
-          }),
-        });
-      } catch (e) { }
-    }
-  });
-};
 let drawBound = false;
 
 function bindDrawFeed() {
@@ -1490,47 +1434,6 @@ function buildPanel(node) {
   fSep.appendChild(sepInput);
   advBody.appendChild(fSep);
 
-  const fStrict = el("div", "k2-f");
-  fStrict.appendChild(el("div", "k2-fl", "严格单图 · 检测到多个 SaveImage 时报错"));
-  const segStrict = el("div", "k2-seg");
-  const stOn = el("button", null, "开启");
-  const stOff = el("button", null, "关闭");
-  stOn.onclick = () => { writeW(node, "严格单图", true); paintAdv(); };
-  stOff.onclick = () => { writeW(node, "严格单图", false); paintAdv(); };
-  segStrict.append(stOn, stOff);
-  fStrict.appendChild(segStrict);
-  advBody.appendChild(fStrict);
-
-  const fAuto = el("div", "k2-f");
-  fAuto.appendChild(el("div", "k2-fl", "自动存档（默认开启）· 运行结束把词和图存进词图库"));
-  const segAuto = el("div", "k2-seg");
-  const auOn = el("button", null, "开启");
-  const auOff = el("button", null, "关闭");
-  auOn.onclick = () => { if (!node.properties) node.properties = {}; node.properties.__k2AutoSave = true; storeSet("luori_autosave", "1"); paintAdv(); };
-  auOff.onclick = () => { if (!node.properties) node.properties = {}; node.properties.__k2AutoSave = false; storeSet("luori_autosave", "0"); paintAdv(); };
-  segAuto.append(auOn, auOff);
-  fAuto.appendChild(segAuto);
-  advBody.appendChild(fAuto);
-
-  function paintAdv() {
-    const strict = readW(node, "严格单图", false);
-    stOn.classList.toggle("on", !!strict);
-    stOff.classList.toggle("on", !strict);
-    const props = node.properties || {};
-    let auto;
-    if (typeof props.__k2AutoSave === "boolean") {
-      auto = props.__k2AutoSave;
-    } else {
-      auto = true;
-      if (!node.properties) node.properties = {};
-      node.properties.__k2AutoSave = true;
-    }
-    storeSet("luori_autosave", auto ? "1" : "0");
-    auOn.classList.toggle("on", auto);
-    auOff.classList.toggle("on", !auto);
-  }
-  paintAdv();
-
   adv.appendChild(advBody);
   body.appendChild(adv);
 
@@ -1582,9 +1485,9 @@ function buildPanel(node) {
   const btnTheme = el("button", "k2-dbtn", "配色");
   btnTheme.type = "button";
   btnTheme.title = "切换面板配色（8 套）：霓虹 / 赛博蓝 / 暗金 / 极光 / 樱粉 / 深海 / 熔岩 / 幻紫";
-  const btnGallery = el("button", "k2-dbtn k2-glow", "词图库");
+  const btnGallery = el("button", "k2-dbtn k2-glow", "落日图库");
   btnGallery.type = "button";
-  btnGallery.title = "我的词图库：看图 / 复制 / 删除 / 手动添加 / 导出";
+  btnGallery.title = "打开落日图库独立网页：看图 / 参数 / 恢复工作流 / 暂存池 / 回收站";
   btnBar.append(btnCopy, btnSkip, btnSfx, btnTheme, btnGallery, btnHist);
 
   btnSfx.classList.toggle("k2-on", sfxOn);
@@ -1734,7 +1637,6 @@ function buildPanel(node) {
 
     const arr = histArr();
     arr.push({ text: text.slice(0, 400), r: rr, src, seed: sd });
-    K2G_PENDING.set(node.id, { prompt: text, seed: sd, source: src, rarity: rr, at: Date.now() });
     if (arr.length > 20) arr.splice(0, arr.length - 20);
     renderHist();
     scheduleFit(node, root, body, true);
@@ -1836,7 +1738,7 @@ function buildPanel(node) {
     document.addEventListener("keydown", onKey);
 
     const head = el("div", "k2g-head");
-    head.appendChild(el("div", "k2g-title", "🗂 我的词图库"));
+    head.appendChild(el("div", "k2g-title", "🗂 我的落日图库"));
     const countEl = el("div", "k2g-count", "读取中…");
     const bar = el("div", "k2g-bar");
     const barFill = el("i");
@@ -2048,7 +1950,7 @@ function buildPanel(node) {
     const skinWrap = el("div", "k2g-skin");
     const skinBtn = el("button", "k2g-skin-btn");
     skinBtn.type = "button";
-    skinBtn.title = "切换词图库配色";
+    skinBtn.title = "切换落日图库配色";
     skinBtn.appendChild(el("i"));
     skinBtn.appendChild(document.createTextNode("配色"));
     const skinPop = el("div", "k2g-skin-pop");
@@ -2353,7 +2255,7 @@ function buildPanel(node) {
       ta.placeholder = "粘贴提示词…";
       const bar2 = el("div", "k2g-cb");
       const cancel = el("button", "k2g-btn", "取消");
-      const save = el("button", "k2g-btn pri", "保存到词图库");
+      const save = el("button", "k2g-btn pri", "保存到落日图库");
       cancel.type = save.type = "button";
       cancel.onclick = () => conf.remove();
       save.onclick = async () => {
@@ -2568,7 +2470,7 @@ function buildPanel(node) {
         countEl.textContent = "读取失败";
         grid.replaceChildren();
         const empty = el("div", "k2g-empty");
-        empty.append(el("div", "k2g-ei", "⚠"), el("div", null, "词图库读取失败：" + e.message));
+        empty.append(el("div", "k2g-ei", "⚠"), el("div", null, "落日图库读取失败：" + e.message));
         grid.appendChild(empty);
       }
     };
@@ -2576,7 +2478,10 @@ function buildPanel(node) {
     await load();
   };
 
-  btnGallery.onclick = openGallery;
+  btnGallery.onclick = () => {
+    try { window.open(window.location.origin + "/luori", "luori-gallery"); }
+    catch (e) { topToast("落日图库网页打开失败"); }
+  };
   window.__k2GalleryOpen = (o) => openGallery(o || {});
 
   let spotTs = 0;
@@ -2840,7 +2745,6 @@ app.registerExtension({
 
     injectCSS();
     bindPointerWatch();          
-    k2gHook();
     installPainting(node);
     applyTriggerDefault(node);   
 
@@ -3267,20 +3171,16 @@ function makeTopButton() {
   b.type = "button";
   b.className = "k2-top-luori";
   b.textContent = "落日";
-  b.title = "落日词图库（点击打开）";
-  b.setAttribute("aria-label", "落日词图库");
+  b.title = "落日落日图库（打开独立网页）";
+  b.setAttribute("aria-label", "落日落日图库");
   b.addEventListener("pointerdown", (e) => e.stopPropagation());
   b.addEventListener("click", (e) => {
     e.stopPropagation();
     e.preventDefault();
-    if (typeof window.__k2GalleryOpen === "function") {
-      try {
-        window.__k2GalleryOpen();
-      } catch (err) {
-        topToast("词图库打开失败");
-      }
-    } else {
-      topToast("先在工作流里放一个 ✨落日-最强-文生图 节点");
+    try {
+      window.open(window.location.origin + "/luori", "luori-gallery");
+    } catch (err) {
+      topToast("落日图库网页打开失败");
     }
   });
   return b;
@@ -3323,6 +3223,84 @@ app.registerExtension({
       new MutationObserver(() => { attachTopButton(); }).observe(document.body, { childList: true });
     } catch (e) { }
     setInterval(() => { attachTopButton(); }, 5000);
+  },
+});
+
+app.registerExtension({
+  name: "luorisunset.GalleryWebBridge",
+  async setup() {
+    let bcBridge = null;
+    try {
+      if (typeof BroadcastChannel !== "undefined") bcBridge = new BroadcastChannel("luori_gallery_bridge");
+    } catch (e) { bcBridge = null; }
+    const seenReq = new Set();
+    const seenOnce = (id) => {
+      if (!id) return true;
+      if (seenReq.has(id)) return false;
+      seenReq.add(id);
+      if (seenReq.size > 120) {
+        const first = seenReq.values().next().value;
+        seenReq.delete(first);
+      }
+      return true;
+    };
+    const reply = (data) => {
+      if (bcBridge) {
+        try { bcBridge.postMessage(data); } catch (e) { }
+      } else {
+        try { localStorage.setItem("luori_gallery_res", JSON.stringify(data)); } catch (e) { }
+      }
+    };
+    const handleCmd = async (msg) => {
+      if (!msg || typeof msg !== "object" || !msg.type) return;
+      if (msg.type === "luori_ping") {
+        reply({ type: "luori_pong" });
+        return;
+      }
+      if (msg.type !== "luori_load_workflow" && msg.type !== "luori_add_text_node") return;
+      if (!seenOnce(msg.reqId)) return;
+      let ok = false;
+      try {
+        if (msg.type === "luori_load_workflow" && msg.workflow && typeof msg.workflow === "object") {
+          await app.loadGraphData(msg.workflow, true, true);
+          try { app.graph?.setDirtyCanvas?.(true, true); } catch (e) { }
+          try { window.focus(); } catch (e) { }
+          ok = true;
+        } else if (msg.type === "luori_add_text_node" && typeof msg.text === "string" && msg.text.trim()) {
+          const L = window.LiteGraph || (typeof LiteGraph !== "undefined" ? LiteGraph : null);
+          if (L && app.graph) {
+            let node = L.createNode("CLIPTextEncode");
+            if (!node) node = L.createNode("Note");
+            if (node) {
+              const w = (node.widgets || []).find((x) => x.name === "text") || (node.widgets || [])[0];
+              if (w) {
+                w.value = msg.text;
+                try { w.callback?.(w.value, app.canvas, node); } catch (e) { }
+              }
+              const mx = Math.round(app.canvas?.graph_mouse?.[0] || 260);
+              const my = Math.round(app.canvas?.graph_mouse?.[1] || 260);
+              if (node.pos) {
+                node.pos[0] = mx + 24;
+                node.pos[1] = my + 24;
+              }
+              app.graph.add(node);
+              try { app.canvas?.selectNode?.(node); } catch (e) { }
+              app.graph.setDirtyCanvas(true, true);
+              ok = true;
+            }
+          }
+        }
+      } catch (e) {
+        ok = false;
+      }
+      reply({ type: "luori_ack", reqId: msg.reqId, ok });
+    };
+    if (bcBridge) bcBridge.addEventListener("message", (ev) => { handleCmd(ev.data); });
+    window.addEventListener("storage", (ev) => {
+      if (ev.key === "luori_gallery_cmd" && ev.newValue) {
+        try { handleCmd(JSON.parse(ev.newValue)); } catch (e) { }
+      }
+    });
   },
 });
 

@@ -1,0 +1,248 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>落日图库</title>
+<link rel="icon" type="image/svg+xml" href="/luori_assets/favicon.svg">
+<link rel="alternate icon" type="image/png" sizes="32x32" href="/luori_assets/favicon-32x32.png">
+<link rel="stylesheet" href="/luori_assets/gallery.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <div class="logo-wrap">
+      <img class="brand-icon" src="/luori_assets/favicon.svg" alt="R">
+      <span class="logo">落日图库</span>
+    </div>
+    <nav class="navtabs">
+      <button class="navtab active" data-view="main">正式库 <b id="cntMain">0</b></button>
+      <button class="navtab" data-view="staged">暂存池 <b id="cntStaged">0</b></button>
+      <button class="navtab" data-view="trash">回收站 <b id="cntTrash">0</b></button>
+      <button type="button" class="navtab-action" id="btnOpenOutput" title="打开 ComfyUI 的 output 输出目录（原图保存位置）">打开 output</button>
+    </nav>
+  </div>
+  <div class="top-actions">
+    <span class="bridge-pill" id="bridgePill" title="与 ComfyUI 画布标签页的连接状态，用于一键恢复工作流和新建文本节点">画布检测中…</span>
+    <label class="switch-wrap toggle-label" title="开启后，出图完成自动收图（只收保存到 output 的正式图，浏览器关了也能收）">
+      <input type="checkbox" id="chkAutoCollect">
+      <span class="slider"></span>
+      <span>自动收图</span>
+    </label>
+    <div class="mode-seg" id="modeSeg" title="自动入正式库：出图直接进正式库；先放暂存池：出图先放暂存池，挑中的再手动入库">
+      <button data-mode="auto" class="active">自动入正式库</button>
+      <button data-mode="staged">先放暂存池</button>
+    </div>
+    <button class="btn" id="btnManualAdd">+ 手动添加</button>
+    <button class="btn" id="btnSettings" title="落日图库设置">⚙ 设置</button>
+  </div>
+</header>
+
+<div class="toolbar" id="filterBar">
+  <input type="search" id="inpSearch" class="search-input" placeholder="搜索提示词 / 模型 / LoRA / 文件名（空格分隔多个词）">
+  <label class="chk toggle-label"><input type="checkbox" id="chkStarOnly"><span class="slider"></span><span>只看星标</span></label>
+  <label class="chk toggle-label"><input type="checkbox" id="chkDupOnly"><span class="slider"></span><span>只看重复词</span></label>
+  <select id="selModel"><option value="">全部模型</option></select>
+  <select id="selSort">
+    <option value="new">最新优先</option>
+    <option value="star">星标优先</option>
+    <option value="old">最早优先</option>
+  </select>
+  <div class="spacer"></div>
+  <span class="stat-text" id="statText"></span>
+</div>
+
+<div class="batchbar" id="batchBar">
+  <label class="chk"><input type="checkbox" id="chkSelectPage"> 全选本页</label>
+  <span class="sel-count" id="selCount">已选 0 项</span>
+  <div id="batchMain" class="batch-group">
+    <button class="btn small danger-outline" data-act="trash_selected">删除选中（进回收站）</button>
+    <button class="btn small" data-act="export_selected">导出选中提示词</button>
+  </div>
+  <div id="batchStaged" class="batch-group hidden">
+    <button class="btn small primary" data-act="stage_in_selected">选中项正式入库</button>
+    <button class="btn small primary-outline" data-act="stage_in_all">全部入库</button>
+    <button class="btn small danger-outline" data-act="trash_selected">删除选中（进回收站）</button>
+    <button class="btn small danger-outline" data-act="clear_staged">清空暂存池（移入回收站）</button>
+  </div>
+  <div id="batchTrash" class="batch-group hidden">
+    <button class="btn small primary-outline" data-act="restore_selected">恢复选中</button>
+    <button class="btn small" data-act="restore_all">全部恢复</button>
+    <button class="btn small danger-outline" data-act="purge_selected">彻底删除选中（仅库内副本）</button>
+    <button class="btn small danger" data-act="empty_trash">清空回收站（仅库内副本）</button>
+  </div>
+</div>
+
+<main class="layout">
+  <section class="grid-pane">
+    <div class="grid" id="grid"></div>
+    <div class="empty hidden" id="emptyState">这里还没有图片</div>
+    <footer class="pager">
+      <button class="btn small" id="btnPrev">上一页</button>
+      <span id="pageInfo">第 1 / 1 页</span>
+      <button class="btn small" id="btnNext">下一页</button>
+      <select id="selSize" class="hidden">
+        <option value="36">36 / 页</option>
+        <option value="60" selected>60 / 页</option>
+        <option value="120">120 / 页</option>
+      </select>
+    </footer>
+  </section>
+
+  <aside class="detail-pane" id="detailPane">
+    <div class="detail-empty" id="detailEmpty">点击左侧图片查看全部参数与工作流信息</div>
+    <div class="detail-body hidden" id="detailBody">
+      <div class="detail-head">
+        <div>
+          <div class="detail-title" id="dTitle">详情</div>
+          <div class="detail-sub" id="dSub"></div>
+        </div>
+        <div class="detail-head-right">
+          <button class="btn small edit-toggle" id="btnEditDetail" type="button" title="进入编辑模式后可修改提示词、参数、LoRA 和角标">✏️ 编辑</button>
+          <button class="btn small" id="btnCloseDetail" title="收起详情">收起 ✕</button>
+        </div>
+      </div>
+      <div class="edit-bar hidden" id="editModeBar">
+        <div class="edit-bar-left">
+          <span class="edit-bar-badge">编辑中</span>
+          <span class="dirty-tip hidden" id="dirtyTip1">有未保存修改</span>
+        </div>
+        <div class="edit-bar-btns">
+          <button class="btn small" id="btnCancelEdit" type="button">取消</button>
+          <button class="btn small primary" type="button" id="btnSaveAll1">保存并退出</button>
+        </div>
+      </div>
+
+      <div class="viewer" id="viewer">
+        <img id="dImg" alt="">
+        <div class="img-missing hidden" id="imgMissing">原图文件暂时找不到（仅显示缩略图）</div>
+      </div>
+      <div class="img-tabs" id="imgTabs"></div>
+      <div class="img-meta" id="imgMeta"></div>
+
+      <div class="btn-grid">
+        <button class="btn small" id="btnStar">☆ 加星标</button>
+        <button class="btn small primary" id="btnLoadWf" type="button">恢复工作流</button>
+        <button class="btn small" id="btnCopyPos">复制正面词</button>
+        <button class="btn small" id="btnCopyNeg">复制负面词</button>
+        <button class="btn small" id="btnToNode" type="button">在画布新建提示词节点</button>
+        <button class="btn small" id="btnOpenFolder">打开所在文件夹</button>
+        <a class="btn small link-btn span2" id="btnDownload" target="_blank" rel="noopener">新窗口看原图</a>
+      </div>
+
+      <div class="badge-view" id="badgeViewBar">
+        <span>角标：</span><span class="badge-view-tag" id="dBadgeViewText">-</span>
+        <span class="badge-view-hint">（点右上角「✏️ 编辑」可修改）</span>
+      </div>
+      <div class="badge-bar hidden" id="badgeEditBar">
+        <div class="badge-row1">
+          <span class="badge-bar-label">角标</span>
+          <input type="text" id="dBadgeInput" maxlength="16" placeholder="留空自动识别，可手输角标或点下方按钮">
+          <button class="btn small" type="button" id="btnBadgeClear" title="清空自定义角标（点「保存并退出」后恢复按模型自动识别）">恢复自动</button>
+        </div>
+        <div class="badge-chips" id="badgeChips"></div>
+      </div>
+      <datalist id="badgeList"></datalist>
+
+      <div class="sec-title" id="paramsTitleView">生成参数</div>
+      <div class="sec-title hidden" id="paramsTitleEdit">生成参数（可编辑）</div>
+      <div class="kv-table" id="kvParams"></div>
+      <label class="sync-line hidden" id="sSyncStagesWrap">
+        <input type="checkbox" id="sSyncStages" checked>
+        <span>同步修改到多采各阶段与图片标签参数</span>
+      </label>
+
+      <div id="curStageWrap">
+        <div class="sec-title" id="curStageTitle">当前图对应采样阶段</div>
+        <div class="kv-table" id="kvCurStage"></div>
+      </div>
+
+      <div id="loraViewWrap">
+        <div class="sec-title">LoRA</div>
+        <div class="lora-list" id="loraViewList"></div>
+      </div>
+      <div id="loraWrap" class="hidden">
+        <div class="sec-title edit-title"><span>LoRA（可改名称和权重 / 增删）</span><button class="btn mini" type="button" id="btnAddLora">＋ 添加 LoRA</button></div>
+        <div class="lora-cols"><span>LoRA 名称 / 文件名</span><span>模型权重</span><span>CLIP 权重</span><span></span></div>
+        <div class="lora-list" id="loraList"></div>
+      </div>
+
+      <div id="stagesWrap">
+        <div class="sec-title">多采阶段对比</div>
+        <div class="table-wrap">
+          <table class="stage-table" id="stageTable"></table>
+        </div>
+      </div>
+
+      <div class="sec-title" id="promptPosTitleView">正面提示词</div>
+      <div class="sec-title hidden" id="promptPosTitleEdit">正面提示词（可编辑）</div>
+      <textarea class="prompt-box" id="dPrompt" rows="6" readonly></textarea>
+
+      <div class="sec-title" id="promptNegTitleView">负面提示词</div>
+      <div class="sec-title hidden" id="promptNegTitleEdit">负面提示词（可编辑）</div>
+      <textarea class="prompt-box" id="dNeg" rows="3" readonly></textarea>
+      <button class="btn small primary full-btn bottom-save hidden" type="button" id="btnSaveAll2">保存全部修改并退出编辑</button>
+    </div>
+  </aside>
+</main>
+
+<div class="modal-mask hidden" id="modalSettings">
+  <div class="modal">
+    <div class="modal-title">落日图库设置 <button class="btn small modal-x" data-close="modalSettings">✕</button></div>
+    <label class="row-line">
+      <input type="checkbox" id="sAutoCollect">
+      <span>后端自动收图（每次出图完成后自动入库，不需要存档节点，浏览器关着也收）</span>
+    </label>
+    <div class="row-line">默认模式：
+      <select id="sMode">
+        <option value="auto">自动入正式库</option>
+        <option value="staged">先放暂存池，手动挑再入库</option>
+      </select>
+    </div>
+    <label class="row-line">
+      <span>条数上限（0 = 不限）：</span>
+      <input type="number" id="sLimit" min="0" step="500" style="width:120px">
+    </label>
+    <label class="row-line">
+      <input type="checkbox" id="sCopyOrig">
+      <span>原图无损复制进落日图库目录（推荐：防清 output 丢大图，保留 PNG 内嵌工作流，可直接恢复整流；关闭则存 WebP q95 省硬盘）</span>
+    </label>
+    <label class="row-line">
+      <input type="checkbox" id="sIncludePreview">
+      <span>暂存池模式下，没有正式保存图时也允许收 PreviewImage 预览图</span>
+    </label>
+    <label class="row-line">
+      <input type="checkbox" id="sUseTrash">
+      <span>删除时放入回收站（开启：删卡可恢复；关闭：删卡直接删除库内副本和缩略图，不进回收站）</span>
+    </label>
+    <label class="row-line">
+      <input type="checkbox" id="sDeleteOutput">
+      <span>删图时同时清理 output 里的原图。<b class="warn-text">开启后：若进回收站，output 原图会被移到回收站隔离区（恢复时搬回、清空回收站才真删）；若不进回收站，将直接永久删除 output 原图。</b></span>
+    </label>
+    <div class="modal-foot">
+      <button class="btn" data-close="modalSettings">取消</button>
+      <button class="btn primary" id="btnSaveSettings">保存设置</button>
+    </div>
+  </div>
+</div>
+
+<div class="modal-mask hidden" id="modalManual">
+  <div class="modal">
+    <div class="modal-title">手动添加一张图到正式库 <button class="btn small modal-x" data-close="modalManual">✕</button></div>
+    <div class="row-line"><input type="file" id="mFile" accept="image/*"></div>
+    <textarea id="mPrompt" class="prompt-box" rows="6" placeholder="填写这张图的提示词（必填）"></textarea>
+    <div class="row-line">
+      <span style="flex-shrink:0">模型角标：</span>
+      <input type="text" id="mBadge" list="badgeList" maxlength="12" placeholder="留空自动识别；可下拉选或直接填 K2 / MI" style="flex:1;background:#100c16;color:#ece8f4;border:1px solid #3b3052;border-radius:7px;padding:6px 8px;outline:none">
+    </div>
+    <div class="modal-foot">
+      <button class="btn" data-close="modalManual">取消</button>
+      <button class="btn primary" id="btnDoManual">上传并存入</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+<script src="/luori_assets/gallery.js"></script>
+</body>
+</html>

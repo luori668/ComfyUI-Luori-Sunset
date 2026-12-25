@@ -1,0 +1,929 @@
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from PIL import Image
+from aiohttp import web
+from server import PromptServer
+
+from . import k2_gallery as kg
+
+PAGE_DIR = Path(__file__).resolve().parent / "web" / "gallery_page"
+_SAFE_NAME = re.compile(r"^[A-Za-z0-9_.-]{1,100}$")
+_MIME = {
+    "index.html": "text/html; charset=utf-8",
+    "gallery.css": "text/css; charset=utf-8",
+    "gallery.js": "application/javascript; charset=utf-8",
+    "favicon.svg": "image/svg+xml",
+    "favicon-32x32.png": "image/png",
+}
+_BYTES_CACHE = [0.0, 0]
+_MODEL_BADGE_RULES = [
+    (re.compile(r"krea[\s_.\-]*2|(?:^|[/\\\s_.\-])(?:k2|kr2)(?:[/\\\s_.\-]|$)"), "K2"),
+    (re.compile(r"moss"), "MI"),
+    (re.compile(r"anima"), "ANI"),
+    (re.compile(r"z[\s_.\-]*image[\s_.\-]*turbo|(?:^|[/\\\s_.\-])zit(?:[/\\\s_.\-]|$)"), "ZIT"),
+    (re.compile(r"z[\s_.\-]*image|(?:^|[/\\\s_.\-])zib(?:[/\\\s_.\-]|$)"), "ZIB"),
+    (re.compile(r"qwen[\s_.\-]*(?:2|image[\s_.\-]*2)"), "QWN2"),
+    (re.compile(r"qwen"), "QWEN"),
+    (re.compile(r"klein.*9b.*base"), "FK9B"),
+    (re.compile(r"klein.*9b"), "FK9"),
+    (re.compile(r"klein.*4b.*base"), "FK4B"),
+    (re.compile(r"klein.*4b"), "FK4"),
+    (re.compile(r"flux[\s_.\-]*2|flux2"), "F2D"),
+    (re.compile(r"kontext"), "F1KX"),
+    (re.compile(r"krea"), "F1KR"),
+    (re.compile(r"flux.*schnell|flux[\s_.\-]*1[\s_.\-]*s(?:[^0-9]|$)"), "F1S"),
+    (re.compile(r"flux"), "F1D"),
+    (re.compile(r"hidream.*o1|hio1"), "HIO1"),
+    (re.compile(r"illustrious"), "IL"),
+    (re.compile(r"noobai|noob[\s_.\-]*ai"), "NAI"),
+    (re.compile(r"pony.*v7|ponyv7"), "PNY7"),
+    (re.compile(r"pony"), "PONY"),
+    (re.compile(r"sdxl|sd[\s_.\-]*xl|(?:^|[/\\\s_.\-])xl(?:[/\\\s_.\-]|$)"), "XL"),
+    (re.compile(r"sd[\s_.\-]*3[\s_.\-]*5"), "SD3"),
+    (re.compile(r"sd[\s_.\-]*3"), "SD3"),
+    (re.compile(r"sd[\s_.\-]*2[\s_.\-]*[01]|sd[\s_.\-]*2"), "SD2"),
+    (re.compile(r"sd[\s_.\-]*1[\s_.\-]*[45]|sd[\s_.\-]*1"), "SD1"),
+    (re.compile(r"wan[\s_.\-]*image.*2[\s_.\-]*7|wi27"), "WI27"),
+    (re.compile(r"wan[\s_.\-]*video|wan[\s_.\-]*2|(?:^|[/\\\s_.\-])wan(?:[/\\\s_.\-]|$)"), "WAN"),
+    (re.compile(r"hunyuan.*video|hunyuanvideo"), "HYV"),
+    (re.compile(r"hunyuan"), "HY"),
+    (re.compile(r"ltxv?[\s_.\-]*2[\s_.\-]*3"), "LTX"),
+    (re.compile(r"ltxv?[\s_.\-]*2"), "LTV2"),
+    (re.compile(r"ltxv|ltx"), "LTXV"),
+    (re.compile(r"hidream"), "HID"),
+    (re.compile(r"aura[\s_.\-]*flow"), "AF"),
+    (re.compile(r"chroma"), "CHR"),
+    (re.compile(r"pixart.*(?:\be\b|[-_.]e)"), "PXE"),
+    (re.compile(r"pixart"), "PXA"),
+    (re.compile(r"lumina"), "L"),
+    (re.compile(r"kolors"), "KLR"),
+    (re.compile(r"cogvideo"), "CVX"),
+    (re.compile(r"mochi"), "MCHI"),
+    (re.compile(r"(?:^|[/\\\s_.\-])svd(?:[/\\\s_.\-]|$)"), "SVD"),
+    (re.compile(r"ernie.*turbo"), "ETRB"),
+    (re.compile(r"ernie"), "ERNI"),
+    (re.compile(r"nucleus"), "NUCL"),
+    (re.compile(r"ace[\s_.\-]*audio"), "ACE"),
+    (re.compile(r"boogu"), "BOOG"),
+    (re.compile(r"(?:^|[/\\\s_.\-])grok(?:[/\\\s_.\-]|$)"), "GROK"),
+    (re.compile(r"happy[\s_.\-]*horse"), "HAPP"),
+    (re.compile(r"ideogram"), "ID40"),
+    (re.compile(r"(?:^|[/\\\s_.\-])lens(?:[/\\\s_.\-]|$)"), "LENS"),
+    (re.compile(r"(?:^|[/\\\s_.\-])mai(?:[/\\\s_.\-]|$)"), "MAI"),
+    (re.compile(r"upscal"), "UPSC"),
+    (re.compile(r"seedream"), "SDR"),
+    (re.compile(r"nano[\s_.\-]*banana"), "NB"),
+    (re.compile(r"gpt[\s_.\-]*image"), "GPTI"),
+]
+
+
+def _match_badge(hay):
+    low = str(hay or "").lower()
+    if not low:
+        return ""
+    for pat, tag in _MODEL_BADGE_RULES:
+        if pat.search(low):
+            return tag
+    return ""
+
+
+def _model_clean(row, params):
+    raw = str(params.get("model") or "").replace("\\", "/").rstrip("/")
+    name = raw.rsplit("/", 1)[-1] if raw else ""
+    for ext in (".safetensors", ".ckpt", ".gguf", ".pt", ".pth", ".bin"):
+        if name.lower().endswith(ext):
+            name = name[:-len(ext)]
+            break
+    return name or str(row.get("badge") or "") or str(row.get("source") or "")
+
+
+def _model_badge(row, cover, params):
+    manual = str(row.get("badge") or "").strip()
+    if manual:
+        return manual[:16]
+    imgs = kg._row_images(row)
+    model_hay = "\n".join([
+        str(params.get("model") or ""),
+        str(cover.get("filename") or row.get("image", {}).get("filename") or ""),
+        " ".join(str(im.get("filename") or "") for im in imgs if isinstance(im, dict)),
+        " ".join(str(s.get("model") or "") for s in (row.get("stages") or []) if isinstance(s, dict)),
+    ])
+    tag = _match_badge(model_hay)
+    if tag:
+        return tag
+    lora_names = " ".join(str(x.get("name") or "") for x in (params.get("lora_details") or []) if isinstance(x, dict))
+    return _match_badge("\n".join([str(params.get("loras") or ""), lora_names]))
+
+
+def _find_row(item_id):
+    for row in kg._read().get("items", []):
+        if row.get("id") == item_id:
+            return row, False
+    for row in kg._read_trash().get("items", []):
+        if row.get("id") == item_id:
+            return row, True
+    return None, False
+
+
+def _total_bytes():
+    now = time.time()
+    if now - _BYTES_CACHE[0] < 5:
+        return _BYTES_CACHE[1]
+    val = kg._dir_bytes(kg.THUMBS) + kg._dir_bytes(kg.UPLOADS)
+    _BYTES_CACHE[0] = now
+    _BYTES_CACHE[1] = val
+    return val
+
+
+def _summary(row, dup_map, trashed=False):
+    imgs = kg._row_images(row)
+    cover = imgs[0] if imgs else {}
+    params = row.get("params") or {}
+    tabs = [str(x.get("tab") or "") for x in imgs]
+    stages = [str(s.get("label") or "") for s in (row.get("stages") or [])]
+    text = str(row.get("prompt") or "")
+    return {
+        "id": row.get("id"),
+        "prompt": text,
+        "snippet": text[:220],
+        "star": bool(row.get("star")),
+        "staged": bool(row.get("staged")),
+        "trashed": bool(trashed),
+        "created": row.get("created") or "",
+        "source": row.get("source") or "",
+        "model": params.get("model") or "",
+        "model_clean": _model_clean(row, params),
+        "model_tag": _model_badge(row, cover, params),
+        "n_images": len(imgs),
+        "tabs": tabs,
+        "stage_labels": list(dict.fromkeys([s for s in stages if s])),
+        "w": cover.get("w") or 0,
+        "h": cover.get("h") or 0,
+        "thumb_url": "/luori/api/img?id=%s&idx=0&kind=thumb" % row.get("id") if (cover.get("thumb") or row.get("thumb")) else "",
+        "dup": dup_map.get(text.strip(), 1),
+    }
+
+
+def _matches(row, q, star_only, dup_map, model):
+    if star_only and not row.get("star"):
+        return False
+    if model and (row.get("params") or {}).get("model") != model:
+        return False
+    if not q:
+        return True
+    params = row.get("params") or {}
+    hay = "\n".join([
+        str(row.get("prompt") or ""),
+        str(row.get("negative") or ""),
+        str(params.get("model") or ""),
+        str(params.get("loras") or ""),
+        str(row.get("source") or ""),
+        " ".join(str(im.get("filename") or "") for im in kg._row_images(row)),
+    ]).lower()
+    terms = [t for t in q.lower().split() if t]
+    return all(t in hay for t in terms)
+
+
+async def page_index(request):
+    target = PAGE_DIR / "index.html"
+    if not target.is_file():
+        return web.Response(text="gallery_page/index.html missing", status=404)
+    return web.Response(text=target.read_text(encoding="utf-8"), content_type="text/html", charset="utf-8",
+                        headers={"Cache-Control": "no-cache"})
+
+
+async def page_asset(request):
+    name = request.match_info.get("name", "")
+    if not _SAFE_NAME.fullmatch(name) or name not in _MIME:
+        raise web.HTTPNotFound()
+    target = (PAGE_DIR / name).resolve()
+    if not target.is_relative_to(PAGE_DIR.resolve()) or not target.is_file():
+        raise web.HTTPNotFound()
+    ctype = _MIME[name].split(";")[0]
+    kwargs = {"charset": "utf-8"} if ctype.startswith("text/") or "javascript" in ctype or ctype.endswith("svg+xml") else {}
+    return web.Response(body=target.read_bytes(), content_type=ctype,
+                        headers={"Cache-Control": "no-cache"}, **kwargs)
+
+
+async def api_settings_get(request):
+    return web.json_response({"settings": kg.get_settings(), "limits": kg.LIMIT}, headers={"Cache-Control": "no-store"})
+
+
+async def api_settings_post(request):
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"error": "bad_request"}, status=400)
+    st = kg.update_settings(body if isinstance(body, dict) else {})
+    return web.json_response({"settings": st})
+
+
+async def api_list(request):
+    q = request.rel_url.query
+    view = q.get("view") or "main"
+    search = (q.get("q") or "").strip()
+    star_only = q.get("star") == "1"
+    dup_only = q.get("dup") == "1"
+    model = q.get("model") or ""
+    sort = q.get("sort") or "new"
+    try:
+        page = max(1, int(q.get("page") or 1))
+    except ValueError:
+        page = 1
+    try:
+        size = min(200, max(12, int(q.get("size") or 60)))
+    except ValueError:
+        size = 60
+    main_items = [r for r in kg._read().get("items", [])]
+    staged_all = [r for r in main_items if r.get("staged")]
+    main_formal = [r for r in main_items if not r.get("staged")]
+    trash_items = kg._read_trash().get("items", [])
+    if view == "staged":
+        pool = staged_all
+    elif view == "trash":
+        pool = trash_items
+    else:
+        pool = main_formal
+    dup_map = {}
+    for r in pool:
+        key = str(r.get("prompt") or "").strip()
+        dup_map[key] = dup_map.get(key, 0) + 1
+    models = {}
+    for r in pool:
+        m = (r.get("params") or {}).get("model")
+        if m:
+            models[m] = models.get(m, 0) + 1
+    filtered = [r for r in pool if _matches(r, search, star_only, dup_map, model)]
+    if dup_only:
+        filtered = [r for r in filtered if dup_map.get(str(r.get("prompt") or "").strip(), 1) > 1]
+    if sort == "old":
+        filtered.sort(key=lambda r: str(r.get("created") or ""))
+    elif sort == "star":
+        filtered.sort(key=lambda r: (not r.get("star"), str(r.get("created") or "")), reverse=False)
+        filtered.sort(key=lambda r: not r.get("star"))
+    else:
+        filtered.sort(key=lambda r: str(r.get("created") or ""), reverse=True)
+    total_filtered = len(filtered)
+    pages = max(1, (total_filtered + size - 1) // size)
+    page = min(page, pages)
+    chunk = filtered[(page - 1) * size:page * size]
+    items = [_summary(r, dup_map, trashed=(view == "trash")) for r in chunk]
+    return web.json_response({
+        "items": items,
+        "total_filtered": total_filtered,
+        "page": page,
+        "pages": pages,
+        "size": size,
+        "counts": {"main": len(main_formal), "staged": len(staged_all), "trash": len(trash_items)},
+        "bytes": _total_bytes(),
+        "settings": kg.get_settings(),
+        "models": sorted(models.items(), key=lambda kv: -kv[1])[:40],
+    }, headers={"Cache-Control": "no-store"})
+
+
+def _has_workflow_file(row, imgs_meta):
+    ent = (kg._row_images(row) or [{}])[0]
+    loc = kg._locate_image(row, ent)
+    if not loc or not loc.is_file():
+        return False
+    try:
+        if loc.parent in (kg.UPLOADS, kg.UPLOADS.resolve()):
+            side = loc.parent / (loc.name + ".meta.json")
+            if side.is_file():
+                s = json.loads(side.read_text(encoding="utf-8"))
+                wf = _read_json_field((s or {}).get("workflow")) if isinstance(s, dict) else None
+                if isinstance(wf, dict) and wf:
+                    return True
+        with Image.open(loc) as im:
+            info = dict(im.info or {})
+        for k, v in info.items():
+            if str(k).lower() == "workflow":
+                wf = _read_json_field(v)
+                if isinstance(wf, dict) and wf:
+                    return True
+    except Exception:
+        pass
+    return False
+
+
+def _detail_payload(row, trashed):
+    imgs = []
+    for idx, ent in enumerate(kg._row_images(row)):
+        loc = kg._locate_image(row, ent)
+        stage = dict(ent.get("stage") or {})
+        imgs.append({
+            "idx": idx,
+            "tab": ent.get("tab") or ("图%d" % (idx + 1)),
+            "label": ent.get("label") or "",
+            "stage": stage,
+            "w": ent.get("w") or 0,
+            "h": ent.get("h") or 0,
+            "bytes": ent.get("bytes") or (loc.stat().st_size if loc and loc.is_file() else 0),
+            "filename": ent.get("filename") or (loc.name if loc else ""),
+            "subfolder": ent.get("subfolder") or "",
+            "available": bool(loc and loc.is_file()),
+            "has_stored": bool(ent.get("stored") or row.get("stored")),
+            "url": "/luori/api/img?id=%s&idx=%d&kind=full" % (row["id"], idx),
+            "thumb": "/luori/api/img?id=%s&idx=%d&kind=thumb" % (row["id"], idx),
+        })
+    row_params = dict(row.get("params") or {})
+    imgs_meta = list(row.get("images") or [])
+    return {
+        "id": row["id"],
+        "trashed": trashed,
+        "staged": bool(row.get("staged")),
+        "star": bool(row.get("star")),
+        "prompt": row.get("prompt") or "",
+        "negative": row.get("negative") or "",
+        "seed": row.get("seed") or "",
+        "source": row.get("source") or "",
+        "rarity": row.get("rarity") or "",
+        "created": row.get("created") or "",
+        "prompt_id": row.get("prompt_id") or "",
+        "model_tag": _model_badge(row, imgs[0] if imgs else {}, row_params),
+        "badge": row.get("badge") or "",
+        "model_clean": _model_clean(row, row_params),
+        "params": row_params,
+        "stages": row.get("stages") or [],
+        "images": imgs,
+        "has_workflow": _has_workflow_file(row, imgs_meta),
+    }
+
+
+async def api_detail(request):
+    item_id = request.rel_url.query.get("id") or ""
+    row, trashed = _find_row(item_id)
+    if row is None:
+        return web.json_response({"error": "not_found"}, status=404)
+    return web.json_response(_detail_payload(row, trashed), headers={"Cache-Control": "no-store"})
+
+
+async def api_img(request):
+    q = request.rel_url.query
+    item_id = q.get("id") or ""
+    kind = q.get("kind") or "full"
+    try:
+        idx = max(0, int(q.get("idx") or 0))
+    except ValueError:
+        idx = 0
+    row, _trashed = _find_row(item_id)
+    if row is None:
+        raise web.HTTPNotFound()
+    imgs = kg._row_images(row)
+    if idx >= len(imgs):
+        idx = 0
+    ent = imgs[idx] if imgs else {}
+    if kind == "thumb":
+        tname = ent.get("thumb") or row.get("thumb") or ""
+        if tname:
+            target = (kg.THUMBS / tname).resolve()
+            if target.is_relative_to(kg.THUMBS.resolve()) and target.is_file():
+                return web.FileResponse(target, headers={"Cache-Control": "private, max-age=3600"})
+    target = kg._locate_image(row, ent)
+    if target and target.is_file():
+        return web.FileResponse(target, headers={"Cache-Control": "private, max-age=60"})
+    tname = ent.get("thumb") or row.get("thumb") or ""
+    if tname:
+        target = (kg.THUMBS / tname).resolve()
+        if target.is_relative_to(kg.THUMBS.resolve()) and target.is_file():
+            return web.FileResponse(target, headers={"Cache-Control": "no-store"})
+    raise web.HTTPNotFound()
+
+
+async def api_star(request):
+    body = await request.json()
+    row = kg.toggle_star(str(body.get("id") or ""), bool(body.get("star")))
+    return web.json_response({"item": row})
+
+
+async def api_stage_in(request):
+    body = await request.json()
+    ids = {str(x) for x in (body.get("ids") or []) if x}
+    move_all = bool(body.get("all"))
+    moved = 0
+    with kg._save_lock:
+        data = kg._read()
+        for row in data.get("items", []):
+            if row.get("staged") and (move_all or row.get("id") in ids):
+                row["staged"] = False
+                row["source"] = "手动入库" if row.get("source") == "暂存池" else row.get("source")
+                moved += 1
+        if moved:
+            kg._write(data)
+    return web.json_response({"moved": moved})
+
+
+def _output_root():
+    return Path(kg.folder_paths.get_output_directory()).resolve()
+
+
+def _row_output_paths(rows):
+    out_root = _output_root()
+    found = set()
+    for row in rows or []:
+        for ent in kg._row_images(row):
+            if str(ent.get("type") or "output").lower() != "output":
+                continue
+            p = kg._output_path(ent.get("filename"), ent.get("subfolder"), "output")
+            if p and p.resolve().is_relative_to(out_root):
+                found.add(p.resolve())
+    return found
+
+
+def _delete_output_originals(rows, keep_rows):
+    shared = _row_output_paths(keep_rows)
+    targets = _row_output_paths(rows) - shared
+    deleted = 0
+    out_root = _output_root()
+    for p in targets:
+        if p.is_relative_to(out_root) and p.is_file():
+            try:
+                p.unlink()
+                deleted += 1
+            except OSError:
+                pass
+    return deleted
+
+
+def _quarantine_outputs(rows, other_rows):
+    shared = _row_output_paths(other_rows)
+    moved = 0
+    skipped = 0
+    out_root = _output_root()
+    base = kg.TRASH_BIN.resolve()
+    base.mkdir(parents=True, exist_ok=True)
+    for row in rows:
+        claimed = []
+        for idx, ent in enumerate(kg._row_images(row)):
+            if str(ent.get("type") or "output").lower() != "output":
+                continue
+            p = kg._output_path(ent.get("filename"), ent.get("subfolder"), "output")
+            if not p or not p.resolve().is_relative_to(out_root):
+                continue
+            p = p.resolve()
+            if p in shared:
+                skipped += 1
+                continue
+            safe_name = Path(str(ent.get("filename") or p.name)).name
+            dst_dir = (base / str(row.get("id") or "")).resolve()
+            if not dst_dir.is_relative_to(base):
+                continue
+            dst = dst_dir / ("%d_%s" % (idx, safe_name))
+            n = 1
+            while dst.exists():
+                dst = dst_dir / ("%d_%d_%s" % (idx, n, safe_name))
+                n += 1
+            try:
+                dst_dir.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(p), str(dst))
+                claimed.append({"orig": str(p), "rel": dst.relative_to(base).as_posix()})
+                shared.add(p)
+                moved += 1
+            except OSError:
+                skipped += 1
+        if claimed:
+            row["_out_moved"] = list(row.get("_out_moved") or []) + claimed
+    return moved, skipped
+
+
+def _restore_outputs(rows):
+    base = kg.TRASH_BIN.resolve()
+    out_root = _output_root()
+    restored = 0
+    renamed = 0
+    for row in rows:
+        records = row.pop("_out_moved", []) or []
+        for rec in records:
+            src = (base / str(rec.get("rel") or "")).resolve()
+            orig = Path(str(rec.get("orig") or "")).resolve()
+            if not src.is_relative_to(base) or not orig.is_relative_to(out_root):
+                continue
+            if not src.is_file():
+                continue
+            target = orig
+            if target.exists():
+                k = 1
+                while target.exists():
+                    target = orig.with_name("%s_restored%d%s" % (orig.stem, k, orig.suffix))
+                    k += 1
+                renamed += 1
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(src), str(target))
+                restored += 1
+            except OSError:
+                pass
+        _clean_quarantine_dir(row.get("id"))
+    return restored, renamed
+
+
+def _clean_quarantine_dir(row_id):
+    if not row_id:
+        return
+    base = kg.TRASH_BIN.resolve()
+    d = (base / str(row_id)).resolve()
+    if not d.is_relative_to(base) or not d.is_dir():
+        return
+    for child in d.iterdir():
+        if child.is_file():
+            try:
+                child.unlink()
+            except OSError:
+                pass
+    try:
+        d.rmdir()
+    except OSError:
+        pass
+
+
+async def api_badge(request):
+    body = await request.json()
+    item_id = str(body.get("id") or "")
+    tag = re.sub(r"\s+", "", str(body.get("badge") or ""))[:16]
+    with kg._save_lock:
+        for fname in ("main", "trash"):
+            data = kg._read() if fname == "main" else kg._read_trash()
+            hit_row = None
+            for row in data.get("items", []):
+                if row.get("id") == item_id:
+                    hit_row = row
+                    break
+            if hit_row is not None:
+                hit_row["badge"] = tag
+                if fname == "main":
+                    kg._write(data)
+                else:
+                    kg._write_trash(data)
+                params = hit_row.get("params") or {}
+                cover = (kg._row_images(hit_row) or [{}])[0]
+                return web.json_response({"ok": True, "model_tag": _model_badge(hit_row, cover, params), "badge": tag, "model_clean": _model_clean(hit_row, params)})
+    return web.json_response({"error": "not_found"}, status=404)
+
+
+def _clean_num(v, integer=False):
+    if v is None or v == "":
+        return None
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return str(v)[:200]
+    if integer:
+        return int(round(f))
+    return round(f, 6)
+
+
+async def api_update(request):
+    body = await request.json()
+    item_id = str(body.get("id") or "")
+    with kg._save_lock:
+        for fname in ("main", "trash"):
+            data = kg._read() if fname == "main" else kg._read_trash()
+            hit_row = None
+            for row in data.get("items", []):
+                if row.get("id") == item_id:
+                    hit_row = row
+                    break
+            if hit_row is None:
+                continue
+            if "prompt" in body:
+                hit_row["prompt"] = str(body.get("prompt") or "")
+            if "negative" in body:
+                hit_row["negative"] = str(body.get("negative") or "")
+            if "source" in body:
+                hit_row["source"] = str(body.get("source") or "").strip()[:80] or "手动"
+            if "badge" in body:
+                hit_row["badge"] = re.sub(r"\s+", "", str(body.get("badge") or ""))[:16]
+            params = dict(hit_row.get("params") or {})
+            in_params = body.get("params") if isinstance(body.get("params"), dict) else {}
+            sync_stages = bool(body.get("sync_stages", True))
+            if "model" in in_params:
+                params["model"] = str(in_params.get("model") or "").strip()
+            if "size" in in_params:
+                params["size"] = str(in_params.get("size") or "").strip()
+            for k in ("seed", "steps", "cfg", "sampler", "scheduler", "denoise"):
+                if k not in in_params:
+                    continue
+                raw = in_params.get(k)
+                if raw is None or str(raw).strip() == "":
+                    params.pop(k, None)
+                    if k == "seed":
+                        hit_row["seed"] = ""
+                    continue
+                if k == "seed":
+                    val = _clean_num(raw, integer=True)
+                    hit_row["seed"] = str(val)
+                elif k == "steps":
+                    val = _clean_num(raw, integer=True)
+                elif k in ("cfg", "denoise"):
+                    val = _clean_num(raw, integer=False)
+                else:
+                    val = str(raw).strip()[:120]
+                if val is not None and val != "":
+                    params[k] = val
+            if "lora_details" in body:
+                raw_loras = body.get("lora_details")
+                clean_loras = []
+                if isinstance(raw_loras, list):
+                    for it in raw_loras[:64]:
+                        if not isinstance(it, dict):
+                            continue
+                        nm = str(it.get("name") or "").strip()[:300]
+                        if not nm:
+                            continue
+                        clean_loras.append({
+                            "name": nm,
+                            "model_strength": _clean_num(it.get("model_strength"), integer=False),
+                            "clip_strength": _clean_num(it.get("clip_strength"), integer=False),
+                        })
+                params["lora_details"] = clean_loras
+                params["loras"] = ", ".join(x["name"] for x in clean_loras)
+            hit_row["params"] = params
+            if sync_stages:
+                stage_keys = ("seed", "steps", "cfg", "sampler", "scheduler", "denoise")
+                patch = {k: params[k] for k in stage_keys if k in params}
+                for st in (hit_row.get("stages") or []):
+                    if isinstance(st, dict):
+                        for k in stage_keys:
+                            if k in patch:
+                                st[k] = patch[k]
+                            elif k in in_params and (in_params.get(k) is None or str(in_params.get(k)).strip() == ""):
+                                st.pop(k, None)
+                imgs_list = hit_row.get("images")
+                if not (isinstance(imgs_list, list) and imgs_list):
+                    imgs_list = [dict(im) for im in kg._row_images(hit_row)]
+                    hit_row["images"] = imgs_list
+                for ent in imgs_list:
+                    if isinstance(ent, dict):
+                        st = ent.get("stage")
+                        if isinstance(st, dict):
+                            for k in stage_keys:
+                                if k in patch:
+                                    st[k] = patch[k]
+                                elif k in in_params and (in_params.get(k) is None or str(in_params.get(k)).strip() == ""):
+                                    st.pop(k, None)
+            if fname == "main":
+                kg._write(data)
+            else:
+                kg._write_trash(data)
+            out = _detail_payload(hit_row, fname == "trash")
+            out["ok"] = True
+            return web.json_response(out, headers={"Cache-Control": "no-store"})
+    return web.json_response({"error": "not_found"}, status=404)
+
+
+async def api_trash_add(request):
+    body = await request.json()
+    ids = {str(x) for x in (body.get("ids") or []) if x}
+    all_staged = bool(body.get("all_staged"))
+    moved = 0
+    purged = 0
+    out_moved = 0
+    out_deleted = 0
+    with kg._save_lock:
+        st = kg.get_settings()
+        data = kg._read()
+        keep = []
+        moving = []
+        for row in data.get("items", []):
+            hit = (row.get("id") in ids) or (all_staged and row.get("staged"))
+            if hit:
+                moving.append(row)
+            else:
+                keep.append(row)
+        if moving:
+            data["items"] = keep
+            kg._write(data)
+            if st["use_trash"]:
+                tdata = kg._read_trash()
+                if st["delete_output"]:
+                    out_moved, _skip = _quarantine_outputs(moving, keep + list(tdata.get("items", [])))
+                tdata["items"] = moving[::-1] + tdata.get("items", [])
+                kg._write_trash(tdata)
+                moved = len(moving)
+            else:
+                _unlink_trash_files(moving)
+                if st["delete_output"]:
+                    out_deleted = _delete_output_originals(moving, keep)
+                purged = len(moving)
+    return web.json_response({"moved": moved, "purged": purged, "trashed": bool(moved), "output_moved": out_moved, "output_deleted": out_deleted})
+
+
+async def api_trash_restore(request):
+    body = await request.json()
+    ids = {str(x) for x in (body.get("ids") or []) if x}
+    restore_all = bool(body.get("all"))
+    restored = 0
+    out_restored = 0
+    with kg._save_lock:
+        tdata = kg._read_trash()
+        keep = []
+        moving = []
+        for row in tdata.get("items", []):
+            if restore_all or row.get("id") in ids:
+                moving.append(row)
+            else:
+                keep.append(row)
+        if moving:
+            data = kg._read()
+            items = data.get("items", [])
+            have = {r.get("id") for r in items}
+            accepted = []
+            for row in moving:
+                if row.get("id") not in have:
+                    items.append(row)
+                    accepted.append(row)
+                    restored += 1
+            out_restored, _renamed = _restore_outputs(accepted)
+            for row in moving:
+                if row not in accepted and row.get("_out_moved"):
+                    row.pop("_out_moved", None)
+                    _clean_quarantine_dir(row.get("id"))
+            data["items"] = items
+            tdata["items"] = keep
+            kg._write(data)
+            kg._write_trash(tdata)
+    return web.json_response({"restored": restored, "output_restored": out_restored})
+
+
+def _unlink_trash_files(rows):
+    files_to_del = set()
+    thumbs_to_del = set()
+    for row in rows:
+        for ent in kg._row_images(row):
+            s = ent.get("stored")
+            if s:
+                files_to_del.add(str(s))
+            t = ent.get("thumb")
+            if t:
+                thumbs_to_del.add(str(t))
+        if row.get("stored"):
+            files_to_del.add(str(row["stored"]))
+        if row.get("thumb"):
+            thumbs_to_del.add(str(row["thumb"]))
+    removed = 0
+    for name in files_to_del:
+        target = (kg.UPLOADS / name).resolve()
+        if target.is_relative_to(kg.UPLOADS.resolve()) and target.is_file():
+            try:
+                target.unlink()
+                removed += 1
+                side = target.parent / (target.name + ".meta.json")
+                if side.is_file():
+                    side.unlink()
+            except OSError:
+                pass
+    for name in thumbs_to_del:
+        target = (kg.THUMBS / name).resolve()
+        if target.is_relative_to(kg.THUMBS.resolve()) and target.is_file():
+            try:
+                target.unlink()
+            except OSError:
+                pass
+    return removed
+
+
+async def api_trash_empty(request):
+    body = await request.json()
+    ids = {str(x) for x in (body.get("ids") or []) if x}
+    purge_all = bool(body.get("all"))
+    with kg._save_lock:
+        tdata = kg._read_trash()
+        keep = []
+        purging = []
+        for row in tdata.get("items", []):
+            if purge_all or (bool(ids) and row.get("id") in ids):
+                purging.append(row)
+            else:
+                keep.append(row)
+        removed = _unlink_trash_files(purging)
+        for row in purging:
+            _clean_quarantine_dir(row.get("id"))
+        tdata["items"] = keep
+        kg._write_trash(tdata)
+    return web.json_response({"purged": len(purging), "files_deleted": removed})
+
+
+def _read_json_field(raw):
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, (bytes, bytearray)):
+        raw = raw.decode("utf-8", "replace")
+    if isinstance(raw, str) and raw.strip():
+        try:
+            obj = json.loads(raw)
+            return obj if isinstance(obj, dict) else None
+        except Exception:
+            return None
+    return None
+
+
+async def api_workflow(request):
+    q = request.rel_url.query
+    item_id = q.get("id") or ""
+    try:
+        idx = max(0, int(q.get("idx") or 0))
+    except ValueError:
+        idx = 0
+    row, _trashed = _find_row(item_id)
+    if row is None:
+        return web.json_response({"error": "not_found"}, status=404)
+    imgs = kg._row_images(row)
+    ent = imgs[idx] if idx < len(imgs) else (imgs[0] if imgs else {})
+    loc = kg._locate_image(row, ent)
+    wf = None
+    api_prompt = None
+    meta_texts = {}
+    if loc and loc.is_file():
+        if loc.parent == kg.UPLOADS.resolve() or loc.parent == kg.UPLOADS:
+            side = loc.parent / (loc.name + ".meta.json")
+            if side.is_file():
+                try:
+                    s = json.loads(side.read_text(encoding="utf-8"))
+                    if isinstance(s, dict):
+                        wf = _read_json_field(s.get("workflow"))
+                        api_prompt = _read_json_field(s.get("prompt"))
+                except Exception:
+                    pass
+        try:
+            with Image.open(loc) as im:
+                info = dict(im.info or {})
+            lower_map = {str(k).lower(): v for k, v in info.items()}
+            if wf is None:
+                wf = _read_json_field(lower_map.get("workflow"))
+            if api_prompt is None:
+                api_prompt = _read_json_field(lower_map.get("prompt"))
+            for k, v in info.items():
+                if k in ("workflow", "prompt"):
+                    continue
+                if isinstance(v, (str, int, float)) and str(v).strip():
+                    meta_texts[str(k)] = str(v)[:3000]
+        except Exception:
+            pass
+    return web.json_response({"workflow": wf, "api_prompt": api_prompt, "meta": meta_texts,
+                              "file": str(loc) if loc else ""}, headers={"Cache-Control": "no-store"})
+
+
+async def api_open_folder(request):
+    body = await request.json()
+    row, _t = _find_row(str(body.get("id") or ""))
+    if row is None:
+        return web.json_response({"ok": False}, status=404)
+    try:
+        idx = max(0, int(body.get("idx") or 0))
+    except ValueError:
+        idx = 0
+    imgs = kg._row_images(row)
+    ent = imgs[idx] if idx < len(imgs) else (imgs[0] if imgs else {})
+    loc = kg._locate_image(row, ent)
+    target = loc or (kg.ROOT if kg.ROOT.is_dir() else None)
+    if not target:
+        return web.json_response({"ok": False}, status=404)
+    try:
+        if os.name == "nt":
+            if loc and loc.is_file():
+                subprocess.Popen(["explorer", "/select,", str(loc)])
+            else:
+                os.startfile(str(target))
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", str(target)])
+        else:
+            subprocess.Popen(["xdg-open", str(target)])
+        return web.json_response({"ok": True})
+    except Exception as exc:
+        return web.json_response({"ok": False, "error": str(exc)[:120]})
+
+
+async def api_open_output(request):
+    try:
+        target = kg._open_output_dir()
+        return web.json_response({"ok": True, "path": str(target)})
+    except Exception as exc:
+        return web.json_response({"ok": False, "error": str(exc)[:120]}, status=500)
+
+
+routes = PromptServer.instance.routes
+routes.get("/luori")(page_index)
+routes.get("/luori/")(page_index)
+routes.get("/luori_assets/{name}")(page_asset)
+routes.get("/luori/api/settings")(api_settings_get)
+routes.post("/luori/api/settings")(api_settings_post)
+routes.get("/luori/api/list")(api_list)
+routes.get("/luori/api/detail")(api_detail)
+routes.get("/luori/api/img")(api_img)
+routes.post("/luori/api/star")(api_star)
+routes.post("/luori/api/badge")(api_badge)
+routes.post("/luori/api/update")(api_update)
+routes.post("/luori/api/stage_in")(api_stage_in)
+routes.post("/luori/api/trash")(api_trash_add)
+routes.post("/luori/api/trash/restore")(api_trash_restore)
+routes.post("/luori/api/trash/empty")(api_trash_empty)
+routes.get("/luori/api/workflow")(api_workflow)
+routes.post("/luori/api/open_folder")(api_open_folder)
+routes.post("/luori/api/open_output")(api_open_output)

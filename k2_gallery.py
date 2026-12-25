@@ -2,6 +2,7 @@ import asyncio
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -20,12 +21,63 @@ ROOT = Path(folder_paths.get_user_directory()).resolve() / "luori_krea2"
 THUMBS = ROOT / "thumbs"
 UPLOADS = ROOT / "uploads"
 INDEX = ROOT / "gallery.json"
-LIMIT = 1000
-WARN_AT = 950
+TRASH_FILE = ROOT / "trash.json"
+SETTINGS_FILE = ROOT / "settings.json"
+TRASH_BIN = ROOT / "trash_bin"
+LIMIT = 10000
+WARN_AT = 9500
 THUMB_MAX = 480
 MAX_UPLOAD = 20 * 1024 * 1024
 LOCK = threading.Lock()
 _save_lock = threading.Lock()
+
+_DEFAULT_SETTINGS = {
+    "auto_collect": True,
+    "mode": "auto",
+    "limit": 10000,
+    "copy_original": True,
+    "include_preview": False,
+    "use_trash": True,
+    "delete_output": False,
+}
+
+
+def get_settings():
+    s = dict(_DEFAULT_SETTINGS)
+    try:
+        if SETTINGS_FILE.is_file():
+            raw = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                for k in s:
+                    if k in raw:
+                        s[k] = raw[k]
+    except Exception:
+        pass
+    s["auto_collect"] = bool(s["auto_collect"])
+    s["mode"] = "staged" if s["mode"] == "staged" else "auto"
+    s["copy_original"] = bool(s["copy_original"])
+    s["include_preview"] = bool(s["include_preview"])
+    s["use_trash"] = bool(s["use_trash"])
+    s["delete_output"] = bool(s["delete_output"])
+    try:
+        s["limit"] = max(0, int(s["limit"]))
+    except Exception:
+        s["limit"] = 10000
+    return s
+
+
+def update_settings(patch):
+    with _save_lock:
+        cur = get_settings()
+        if isinstance(patch, dict):
+            for k in _DEFAULT_SETTINGS:
+                if k in patch:
+                    cur[k] = patch[k]
+        _ensure()
+        tmp = SETTINGS_FILE.with_name("settings.tmp.json")
+        tmp.write_text(json.dumps(cur, ensure_ascii=False, indent=1), encoding="utf-8")
+        os.replace(tmp, SETTINGS_FILE)
+    return get_settings()
 
 
 def _ensure():
@@ -59,6 +111,29 @@ def _write(data):
         handle.flush()
         os.fsync(handle.fileno())
     os.replace(temp, INDEX)
+
+
+def _read_trash():
+    _ensure()
+    if not TRASH_FILE.is_file():
+        return {"version": 1, "items": []}
+    try:
+        data = json.loads(TRASH_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return {"version": 1, "items": []}
+    if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+        return {"version": 1, "items": []}
+    return data
+
+
+def _write_trash(data):
+    _ensure()
+    temp = TRASH_FILE.with_name("trash.tmp.json")
+    with open(temp, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write(json.dumps(data, ensure_ascii=False, indent=1))
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(temp, TRASH_FILE)
 
 
 def _now():
@@ -140,13 +215,48 @@ def _locate(row):
     image = row.get("image") or {}
     if row.get("stored"):
         target = (UPLOADS / row.get("stored")).resolve()
-        return target if target.is_relative_to(UPLOADS) and target.is_file() else None
+        if target.is_relative_to(UPLOADS) and target.is_file():
+            return target
     if not image.get("filename"):
         return None
     return _output_path(image.get("filename"), image.get("subfolder"), image.get("type"))
 
 
+def _row_images(row):
+    imgs = row.get("images")
+    if isinstance(imgs, list) and imgs:
+        return imgs
+    im = row.get("image") or {}
+    return [{
+        "filename": im.get("filename") or "",
+        "subfolder": im.get("subfolder") or "",
+        "type": im.get("type") or "output",
+        "stored": row.get("stored") or "",
+        "thumb": row.get("thumb") or "",
+        "tab": "最终图",
+        "label": "",
+        "stage": {},
+    }]
+
+
+def _locate_image(row, entry):
+    entry = entry or {}
+    stored = entry.get("stored") or row.get("stored")
+    if stored:
+        target = (UPLOADS / str(stored)).resolve()
+        if target.is_relative_to(UPLOADS) and target.is_file():
+            return target
+    fn = entry.get("filename")
+    if fn:
+        got = _output_path(fn, entry.get("subfolder"), entry.get("type"))
+        if got:
+            return got
+    return _locate(row)
+
+
 def _public(row):
+    imgs = _row_images(row)
+    cover = imgs[0] if imgs else {}
     return {
         "id": row.get("id"),
         "prompt": row.get("prompt", ""),
@@ -155,11 +265,16 @@ def _public(row):
         "rarity": row.get("rarity", ""),
         "star": bool(row.get("star")),
         "created": row.get("created", ""),
-        "has_image": bool(row.get("thumb") or row.get("stored") or row.get("image")),
+        "has_image": bool(row.get("thumb") or row.get("stored") or row.get("image") or imgs),
         "thumb_url": "/luori/k2/gallery/thumb/" + row.get("id", "") if row.get("thumb") else "",
         "params": row.get("params") or {},
         "stages": row.get("stages") or [],
         "file": str((row.get("image") or {}).get("filename") or row.get("stored") or ""),
+        "staged": bool(row.get("staged")),
+        "badge": row.get("badge") or "",
+        "image_count": len(imgs),
+        "w": cover.get("w") or 0,
+        "h": cover.get("h") or 0,
     }
 
 
@@ -179,7 +294,7 @@ def _dir_bytes(path):
 
 def list_payload():
     data = _read()
-    items = data.get("items", [])
+    items = [r for r in data.get("items", []) if not r.get("staged")]
     counts = {}
     for row in items:
         key = str(row.get("prompt") or "").strip()
@@ -189,11 +304,13 @@ def list_payload():
         item = _public(row)
         item["dup"] = counts.get(str(row.get("prompt") or "").strip(), 1)
         public_items.append(item)
+    st = get_settings()
+    lim = st["limit"]
     return {
         "items": public_items,
         "total": len(items),
-        "limit": LIMIT,
-        "warn": WARN_AT,
+        "limit": lim,
+        "warn": int(lim * 0.95) if lim else 0,
         "bytes": _dir_bytes(THUMBS) + _dir_bytes(UPLOADS),
     }
 
@@ -376,8 +493,16 @@ def _extract_all(prompt_id):
     fields = {"steps": "steps", "cfg": "cfg", "sampler_name": "sampler",
               "scheduler": "scheduler", "denoise": "denoise"}
     loras = []
+    lora_details = []
     sampler_ids = []
-    for nid, spec in graph.items():
+    chain = _chain_nodes(graph, entry)
+    all_ids = sorted(graph.keys(), key=_node_key)
+    if chain:
+        ordered_ids = [n for n in all_ids if str(n) in chain] + [n for n in all_ids if str(n) not in chain]
+    else:
+        ordered_ids = all_ids
+    for nid in ordered_ids:
+        spec = graph.get(nid)
         if not isinstance(spec, dict):
             continue
         ct = str(spec.get("class_type") or "")
@@ -392,8 +517,8 @@ def _extract_all(prompt_id):
                 val = ins.get(key)
                 if field not in out and not isinstance(val, (list, tuple, dict)) and val not in (None, ""):
                     out[field] = val
-        if any(tag in ct for tag in ("CheckpointLoader", "UNETLoader", "UnetLoader", "ModelLoader")):
-            for key in ("ckpt_name", "unet_name", "model_name"):
+        if any(tag in low for tag in ("checkpointloader", "unetloader", "modelloader", "diffusionloader")):
+            for key in ("ckpt_name", "unet_name", "model_name", "checkpoint_name"):
                 val = ins.get(key)
                 if isinstance(val, str) and val and "model" not in out:
                     out["model"] = val
@@ -402,13 +527,27 @@ def _extract_all(prompt_id):
             height = ins.get("height")
             if isinstance(width, int) and isinstance(height, int) and "size" not in out:
                 out["size"] = str(width) + "x" + str(height)
-        if "LoraLoader" in ct:
+        if "lora" in low:
             val = ins.get("lora_name")
-            if isinstance(val, str) and val and val not in loras and len(loras) < 6:
+            if isinstance(val, str) and val and val not in loras and len(loras) < 32:
                 loras.append(val)
+                lora_details.append({
+                    "name": val,
+                    "model_strength": _resolve_value(graph, ins.get("strength_model")),
+                    "clip_strength": _resolve_value(graph, ins.get("strength_clip")),
+                })
+            raw_lora_text = ins.get("text") if isinstance(ins.get("text"), str) else ""
+            for tag in re.finditer(r"<lora:([^:<>]+):([0-9.]+)(?::([0-9.]+))?>", raw_lora_text):
+                nm = tag.group(1).strip()
+                if not nm or nm in loras or len(loras) >= 32:
+                    continue
+                sm = float(tag.group(2))
+                sc = float(tag.group(3)) if tag.group(3) is not None else sm
+                loras.append(nm)
+                lora_details.append({"name": nm, "model_strength": sm, "clip_strength": sc})
     if loras:
         out["loras"] = ", ".join(loras)
-    chain = _chain_nodes(graph, entry)
+        out["lora_details"] = lora_details
     return {"params": out, "stages": _build_stages(graph, sampler_ids, chain)}
 
 
@@ -505,59 +644,367 @@ def auto_prompt(prompt_id):
     return "\n".join(rows[:6])[:4000]
 
 
-def add_item(prompt, seed="", source="", rarity="", prompt_id="", require_image=False, image=_MISSING, node_id=""):
+def _cond_texts(graph, cond_vals, exclude_nodes):
+    found = []
+    seen_nodes = set()
+    queue = [str(v[0]) for v in cond_vals if isinstance(v, (list, tuple)) and len(v) == 2]
+    while queue:
+        nid = queue.pop(0)
+        if nid in seen_nodes or nid in exclude_nodes:
+            continue
+        seen_nodes.add(nid)
+        spec = graph.get(nid)
+        if not isinstance(spec, dict):
+            continue
+        ct = str(spec.get("class_type") or "")
+        if ct == "ConditioningZeroOut":
+            continue
+        ins = spec.get("inputs")
+        if not isinstance(ins, dict):
+            continue
+        if any(k in ct for k in ("TextEncode", "Prompt", "Text", "Primitive")):
+            for key in ("text", "value", "string"):
+                s = _as_text(ins.get(key))
+                if s and s not in found:
+                    found.append(s)
+                if s:
+                    break
+        for v in ins.values():
+            if isinstance(v, (list, tuple)) and len(v) == 2:
+                up = str(v[0])
+                if up not in seen_nodes and up not in exclude_nodes:
+                    queue.append(up)
+    return found
+
+
+def _cond_graph_prompts(pid):
+    graph, entry = _prompt_graph(pid)
+    if graph is None or entry is None:
+        return "", ""
+    pos_seeds = []
+    neg_seeds = []
+    for spec in graph.values():
+        ins = spec.get("inputs") if isinstance(spec, dict) else None
+        if not isinstance(ins, dict):
+            continue
+        for key, bag in (("positive", pos_seeds), ("negative", neg_seeds)):
+            val = ins.get(key)
+            if isinstance(val, (list, tuple)) and len(val) == 2:
+                bag.append(val)
+    pos_ids = _upstream(graph, [str(v[0]) for v in pos_seeds]) if pos_seeds else set()
+    neg_ids = _upstream(graph, [str(v[0]) for v in neg_seeds]) if neg_seeds else set()
+    neg_only = neg_ids - pos_ids
+    pos_roots = {str(v[0]) for v in pos_seeds}
+    neg_roots = {str(v[0]) for v in neg_seeds}
+    pos_list = _cond_texts(graph, pos_seeds, neg_only)
+    neg_exclude = (pos_ids - neg_ids) | (pos_roots - neg_roots)
+    neg_list = _cond_texts(graph, neg_seeds, neg_exclude)
+    return "\n".join(pos_list[:8]), "\n".join(neg_list[:8])
+
+
+_IMG_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp", ".bmp")
+
+
+def _png_meta(source):
+    try:
+        with Image.open(source) as im:
+            info = dict(im.info or {})
+            size = im.size
+        return size[0], size[1], info
+    except Exception:
+        return 0, 0, {}
+
+
+def _write_webp_original(source, target, info):
+    with Image.open(source) as im:
+        im.convert("RGB").save(target, format="WEBP", quality=95, method=6)
+    side = {}
+    for key in ("workflow", "prompt"):
+        val = info.get(key)
+        if isinstance(val, (str, dict)):
+            side[key] = val
+    if side:
+        (target.parent / (target.name + ".meta.json")).write_text(
+            json.dumps(side, ensure_ascii=False), encoding="utf-8"
+        )
+
+
+def _single_image_entry(row_id, image, copy_original, start_idx=0):
+    entry = {
+        "filename": str(image.get("filename") or ""),
+        "subfolder": str(image.get("subfolder") or ""),
+        "type": str(image.get("type") or "output"),
+        "save_node": "",
+        "label": "",
+        "tab": "最终图",
+        "stage": {},
+        "w": 0,
+        "h": 0,
+        "bytes": 0,
+        "stored": "",
+        "thumb": "",
+    }
+    src = _output_path(entry["filename"], entry["subfolder"], entry["type"])
+    if not src or src.suffix.lower() not in _IMG_SUFFIXES:
+        return None
+    tag = "%s_%d" % (row_id, start_idx)
+    w, h, info = _png_meta(src)
+    entry["w"], entry["h"] = w, h
+    try:
+        entry["bytes"] = src.stat().st_size
+    except OSError:
+        pass
+    _ensure()
+    try:
+        if copy_original:
+            suffix = src.suffix.lower()
+            if suffix not in _IMG_SUFFIXES:
+                suffix = ".png"
+            name = tag + suffix
+            shutil.copy2(str(src), str(UPLOADS / name))
+            entry["stored"] = name
+        else:
+            name = tag + ".webp"
+            _write_webp_original(src, UPLOADS / name, info)
+            entry["stored"] = name
+    except Exception:
+        entry["stored"] = ""
+    try:
+        tname = tag + ".webp"
+        _thumb(src, THUMBS / tname)
+        entry["thumb"] = tname
+    except Exception:
+        entry["thumb"] = ""
+    return entry
+
+
+def _build_image_entries(row_id, pid, allow_preview=False, copy_original=True, skip_keys=None, start_idx=0, ext=None):
+    graph, entry = _prompt_graph(pid)
+    if graph is None or entry is None:
+        return []
+    ext = ext or _extract_all(pid)
+    stages = ext.get("stages") or []
+    smap = {}
+    for st in stages:
+        node = str(st.get("node") or "").lstrip("#")
+        if node:
+            smap[node] = st
+    sset = set(smap.keys())
+    for nid, spec in graph.items():
+        if isinstance(spec, dict):
+            low = str(spec.get("class_type") or "").lower()
+            if "sampler" in low and "select" not in low:
+                sset.add(str(nid))
+    raw = []
+    outputs = entry.get("outputs") or {}
+    for nid in sorted(outputs, key=_node_key):
+        node_out = outputs.get(nid)
+        if not isinstance(node_out, dict):
+            continue
+        imgs = node_out.get("images")
+        if not isinstance(imgs, list):
+            continue
+        for im in imgs:
+            if not isinstance(im, dict) or not im.get("filename"):
+                continue
+            fn = str(im.get("filename") or "")
+            if not fn.lower().endswith(_IMG_SUFFIXES):
+                continue
+            meta = im.get("metadata")
+            if isinstance(meta, dict) and str(meta.get("kind") or "").lower() in ("video", "audio"):
+                continue
+            typ = str(im.get("type") or "output").lower()
+            up = _upstream(graph, [str(nid)])
+            my_samps = [s for s in sset if s in up]
+            best_s = max(my_samps, key=lambda s: _sampler_depth(graph, s, sset, set())) if my_samps else ""
+            depth_val = _sampler_depth(graph, best_s, sset, set()) if best_s else 0
+            st = smap.get(best_s) or {}
+            raw.append({
+                "filename": str(im.get("filename")),
+                "subfolder": str(im.get("subfolder") or ""),
+                "type": typ,
+                "save_node": str(nid),
+                "label": str(st.get("label") or ""),
+                "depth": depth_val,
+                "stage": {k: st[k] for k in ("label", "node", "seed", "steps", "cfg", "sampler", "scheduler", "denoise", "start", "end") if k in st},
+            })
+    formal = [r for r in raw if r["type"] == "output"]
+    chosen = formal if formal else (raw if allow_preview else [])
+    chosen.sort(key=lambda r: (-r["depth"], _node_key(r["save_node"])))
+    skip_keys = skip_keys or set()
+    out = []
+    used_tabs = set()
+    cur_idx = start_idx
+    for item in chosen:
+        key = (item["filename"], item["subfolder"], item["type"])
+        if key in skip_keys:
+            continue
+        skip_keys.add(key)
+        st_entry = _single_image_entry(row_id, item, copy_original, cur_idx)
+        if not st_entry:
+            continue
+        cur_idx += 1
+        st_entry["save_node"] = item["save_node"]
+        st_entry["label"] = item["label"]
+        st_entry["stage"] = item["stage"]
+        base_tab = "最终图" if not out and start_idx == 0 else ((item["label"] + "图") if item["label"] else ("节点" + item["save_node"]))
+        tab = base_tab
+        n = 2
+        while tab in used_tabs:
+            tab = "%s %d" % (base_tab, n)
+            n += 1
+        used_tabs.add(tab)
+        st_entry["tab"] = tab
+        out.append(st_entry)
+    return out
+
+
+def _stage_seed(row):
+    imgs = row.get("images") or []
+    if imgs and isinstance(imgs[0], dict):
+        st = imgs[0].get("stage") or {}
+        if st.get("seed") not in (None, ""):
+            return str(st["seed"])
+    params = row.get("params") or {}
+    return str(params.get("seed") or "") if params.get("seed") not in (None, "") else ""
+
+
+def add_item(prompt, seed="", source="", rarity="", prompt_id="", require_image=False, image=_MISSING, node_id="",
+             explicit_prompt=False, staged=False, auto_images=False, allow_empty=False):
     pid = str(prompt_id or "")
     text = str(prompt or "").strip()
+    explicit = bool(explicit_prompt or prompt and str(prompt).strip())
+    neg_text = ""
+    if pid and (not text or auto_images):
+        try:
+            pos_auto, neg_auto = _cond_graph_prompts(pid)
+            neg_text = neg_auto
+            if not text and auto_images and pos_auto:
+                text = pos_auto
+        except Exception:
+            pass
     if not text and pid:
         text = auto_prompt(pid)
     if not text:
-        raise ValueError("empty_prompt")
+        if allow_empty and auto_images:
+            text = "（无文本提示词）"
+        else:
+            raise ValueError("empty_prompt")
     with _save_lock:
         data = _read()
         items = data.get("items", [])
-        if len(items) >= LIMIT:
-            raise OverflowError("full")
+        existing = None
         if pid:
-            for old in reversed(items[-40:]):
-                if str(old.get("prompt_id") or "") == pid and old.get("prompt") == text:
-                    return SKIP_DUPLICATE
-        if not _on_image_chain(pid, node_id):
+            for old in reversed(items):
+                if str(old.get("prompt_id") or "") == pid:
+                    existing = old
+                    break
+        if existing is not None:
+            changed = False
+            if explicit and text and text != existing.get("prompt"):
+                existing["prompt"] = text
+                changed = True
+            if neg_text and not existing.get("negative"):
+                existing["negative"] = neg_text
+                changed = True
+            if auto_images:
+                st = get_settings()
+                cur_imgs = _row_images(existing)
+                have = {(x.get("filename"), x.get("subfolder") or "", x.get("type") or "output") for x in cur_imgs}
+                fresh = _build_image_entries(
+                    str(existing.get("id")), pid,
+                    allow_preview=(bool(existing.get("staged")) and st["include_preview"]),
+                    copy_original=st["copy_original"],
+                    skip_keys=have,
+                    start_idx=len(cur_imgs),
+                    ext={"params": existing.get("params") or {}, "stages": existing.get("stages") or []},
+                )
+                if fresh:
+                    if isinstance(existing.get("images"), list) and existing["images"]:
+                        existing["images"].extend(fresh)
+                    else:
+                        existing["images"] = cur_imgs + fresh
+                    changed = True
+            if changed:
+                _write(data)
+                return _public(existing)
+            return SKIP_DUPLICATE
+        lim = get_settings()["limit"]
+        if lim > 0 and len(items) >= lim:
+            raise OverflowError("full")
+        if not auto_images and not _on_image_chain(pid, node_id):
             return SKIP_UNUSED
-        if image is _MISSING:
-            image = _first_image(pid) if pid else None
-        if require_image and not image:
+        st = get_settings()
+        ext = _extract_all(pid) if pid else {"params": {}, "stages": []}
+        row_id = _new_id()
+        imgs = []
+        if auto_images and pid:
+            imgs = _build_image_entries(
+                row_id, pid,
+                allow_preview=(bool(staged) and st["include_preview"]),
+                copy_original=st["copy_original"],
+                ext=ext,
+            )
+        if image is _MISSING and pid and not auto_images:
+            image = _first_image(pid)
+        if not imgs and isinstance(image, dict) and image.get("filename"):
+            single = _single_image_entry(row_id, image, st["copy_original"])
+            if single:
+                imgs = [single]
+        if require_image and not imgs:
             return SKIP_NO_IMAGE
+        cover = imgs[0] if imgs else {}
+        cover_image = ({"filename": cover.get("filename"), "subfolder": cover.get("subfolder"), "type": cover.get("type")}
+                       if cover.get("filename") else (image if isinstance(image, dict) else {}))
         row = {
-            "id": _new_id(),
+            "id": row_id,
             "prompt": text,
+            "negative": neg_text,
             "prompt_id": pid,
-            "seed": str(seed or ""),
+            "seed": str(seed or "") or _stage_seed({"images": imgs, "params": ext["params"]}),
             "source": str(source or ""),
             "rarity": str(rarity or ""),
             "created": _now(),
             "star": False,
-            "params": (_ext := _extract_all(pid))["params"],
-            "stages": _ext["stages"],
-            "image": image or {},
-            "thumb": "",
-            "stored": "",
+            "staged": bool(staged),
+            "params": ext["params"],
+            "stages": ext["stages"],
+            "image": cover_image or {},
+            "images": imgs,
+            "thumb": cover.get("thumb") or "",
+            "stored": cover.get("stored") or "",
         }
-        if image:
-            src = _output_path(image.get("filename"), image.get("subfolder"), image.get("type"))
-            if src:
-                name = row["id"] + ".webp"
-                try:
-                    _thumb(src, THUMBS / name)
-                    row["thumb"] = name
-                except Exception:
-                    row["thumb"] = ""
         items.append(row)
         data["items"] = items
         _write(data)
         return _public(row)
 
 
-def add_upload(data_bytes, prompt, filename="", source="手动"):
+def _clean_badge(value):
+    return re.sub(r"\s+", "", str(value or ""))[:12]
+
+
+def _model_from_info(info):
+    raw = (info or {}).get("prompt")
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except Exception:
+            raw = None
+    if not isinstance(raw, dict):
+        return ""
+    for spec in raw.values():
+        if not isinstance(spec, dict):
+            continue
+        ins = spec.get("inputs") or {}
+        for key in ("unet_name", "ckpt_name", "model_name"):
+            val = ins.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+    return ""
+
+
+def add_upload(data_bytes, prompt, filename="", source="手动", badge=""):
     text = str(prompt or "").strip()
     if not text:
         raise ValueError("empty_prompt")
@@ -566,25 +1013,31 @@ def add_upload(data_bytes, prompt, filename="", source="手动"):
     with _save_lock:
         data = _read()
         items = data.get("items", [])
-        if len(items) >= LIMIT:
+        lim = get_settings()["limit"]
+        if lim > 0 and len(items) >= lim:
             raise OverflowError("full")
+        tag = _clean_badge(badge)
         row = {
             "id": _new_id(),
             "prompt": text,
+            "negative": "",
             "seed": "",
             "source": str(source or "手动"),
             "rarity": "",
             "created": _now(),
             "star": False,
+            "staged": False,
+            "badge": tag,
             "params": {},
             "stages": [],
             "image": {"filename": str(filename or "")},
+            "images": [],
             "thumb": "",
             "stored": "",
         }
         _ensure()
         suffix = Path(str(filename or "")).suffix.lower()
-        if suffix not in (".png", ".jpg", ".jpeg", ".webp", ".bmp"):
+        if suffix not in _IMG_SUFFIXES:
             suffix = ".png"
         stored = row["id"] + suffix
         target = UPLOADS / stored
@@ -593,9 +1046,28 @@ def add_upload(data_bytes, prompt, filename="", source="手动"):
         try:
             with Image.open(target) as probe:
                 probe.verify()
+            w, h, _info = _png_meta(target)
+            auto_model = _model_from_info(_info)
+            if auto_model:
+                row["params"]["model"] = auto_model
+            tname = row["id"] + ".webp"
+            _thumb(target, THUMBS / tname)
             row["stored"] = stored
-            _thumb(target, THUMBS / (row["id"] + ".webp"))
-            row["thumb"] = row["id"] + ".webp"
+            row["thumb"] = tname
+            row["images"] = [{
+                "filename": str(filename or ""),
+                "subfolder": "",
+                "type": "upload",
+                "save_node": "",
+                "label": "",
+                "tab": "最终图",
+                "stage": {},
+                "w": w,
+                "h": h,
+                "bytes": len(data_bytes),
+                "stored": stored,
+                "thumb": tname,
+            }]
         except Exception:
             try:
                 target.unlink()
@@ -632,6 +1104,15 @@ def remove_item(item_id, purge=False):
             keep.append(row)
         if found is None:
             raise KeyError(item_id)
+        if not purge:
+            tdata = _read_trash()
+            titems = tdata.get("items", [])
+            titems.insert(0, found)
+            tdata["items"] = titems
+            data["items"] = keep
+            _write(data)
+            _write_trash(tdata)
+            return {"removed": item_id, "purged": False, "trashed": True}
         purged = False
         if purge:
             target = _locate(found)
@@ -719,7 +1200,7 @@ async def gallery_add(request):
             return web.json_response({"skipped": row}, status=200)
         return web.json_response({"item": row, "total": len(_read().get("items", []))}, status=201)
     except OverflowError:
-        return web.json_response({"error": "full", "limit": LIMIT}, status=409)
+        return web.json_response({"error": "full", "limit": get_settings()["limit"]}, status=409)
     except ValueError:
         return web.json_response({"error": "empty_prompt"}, status=400)
 
@@ -731,6 +1212,7 @@ async def gallery_manual(request):
         payload = None
         text = ""
         name = ""
+        badge = ""
         async for part in multipart:
             if part.name == "image" and part.filename is not None:
                 chunks = []
@@ -747,13 +1229,15 @@ async def gallery_manual(request):
                 name = part.filename
             elif part.name == "prompt":
                 text = (await part.read()).decode("utf-8", "replace")
+            elif part.name == "badge":
+                badge = (await part.read()).decode("utf-8", "replace")
         if payload is None:
             return web.json_response({"error": "image_required"}, status=400)
-        row = add_upload(payload, text, name)
+        row = add_upload(payload, text, name, badge=badge)
         return web.json_response({"item": row, "total": len(_read().get("items", []))}, status=201)
     except OverflowError as exc:
         if str(exc) == "full":
-            return web.json_response({"error": "full", "limit": LIMIT}, status=409)
+            return web.json_response({"error": "full", "limit": get_settings()["limit"]}, status=409)
         return web.json_response({"error": "too_large"}, status=413)
     except ValueError as exc:
         return web.json_response({"error": str(exc)}, status=400)
@@ -828,3 +1312,77 @@ async def gallery_open_output(request):
         return web.json_response({"ok": True, "path": str(target)})
     except Exception as exc:
         return web.json_response({"ok": False, "error": str(exc)[:120]}, status=500)
+
+
+def _auto_collect_bg(prompt_id):
+    pid = str(prompt_id or "")
+    if not pid or not get_settings().get("auto_collect"):
+        return
+    for _ in range(20):
+        if not get_settings().get("auto_collect"):
+            return
+        try:
+            graph, entry = _prompt_graph(pid)
+        except Exception:
+            return
+        if graph is not None and entry is not None:
+            status = str(((entry.get("status") or {}).get("status_str")) or "")
+            if status == "error":
+                return
+            has_out = False
+            for _nid, spec in (entry.get("outputs") or {}).items():
+                if not isinstance(spec, dict):
+                    continue
+                for im in (spec.get("images") or []):
+                    if isinstance(im, dict) and im.get("filename") and str(im.get("type") or "output").lower() == "output" and str(im.get("filename") or "").lower().endswith(_IMG_SUFFIXES):
+                        if _output_path(im.get("filename"), im.get("subfolder"), im.get("type")):
+                            has_out = True
+                            break
+                if has_out:
+                    break
+            if has_out:
+                st = get_settings()
+                try:
+                    add_item("", "", "自动入库" if st["mode"] == "auto" else "暂存池", "", pid,
+                             require_image=True, auto_images=True,
+                             staged=(st["mode"] == "staged"), allow_empty=True)
+                except Exception:
+                    pass
+                return
+        time.sleep(0.15)
+
+
+def _install_auto_collect():
+    try:
+        q = PromptServer.instance.prompt_queue
+    except Exception:
+        return False
+    if q is None or getattr(q, "_luori_auto_wrapped", False):
+        return False
+    orig = q.task_done
+
+    def wrapped(item_id, history_result, status=None, process_item=None):
+        pid = ""
+        try:
+            cur = (getattr(q, "currently_running", {}) or {}).get(item_id)
+            if isinstance(cur, (list, tuple)) and len(cur) > 1:
+                pid = str(cur[1] or "")
+        except Exception:
+            pid = ""
+        res = orig(item_id, history_result, status=status, process_item=process_item)
+        if pid:
+            try:
+                threading.Thread(target=_auto_collect_bg, args=(pid,), daemon=True).start()
+            except Exception:
+                pass
+        return res
+
+    q.task_done = wrapped
+    q._luori_auto_wrapped = True
+    return True
+
+
+try:
+    _install_auto_collect()
+except Exception:
+    pass

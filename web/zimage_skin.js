@@ -233,7 +233,7 @@ const zsWarm = () => {
   zsAudio();
 };
 
-let zsPend = null;
+const ZS_PENDING = new Map();
 let zsHooked = false;
 const zsHint = (nodeId, msg) => {
   try {
@@ -247,45 +247,57 @@ const zsHint = (nodeId, msg) => {
     h.__t = setTimeout(() => { h.style.display = "none"; }, 4200);
   } catch (e) { }
 };
+const zsBackendAuto = () => {
+  let pending = null;
+  return () => {
+    if (!pending) {
+      pending = fetch("/luori/api/settings", { cache: "no-store" })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d) => !!(d && d.settings && d.settings.auto_collect))
+        .catch(() => false);
+      setTimeout(() => { pending = null; }, 30000);
+    }
+    return pending;
+  };
+};
+
 const zsAutoSave = () => {
   if (zsHooked) return;
   zsHooked = true;
-  const drop = () => { zsPend = null; };
+  const backendOn = zsBackendAuto();
+  const drop = () => { ZS_PENDING.clear(); };
   api.addEventListener("execution_error", drop);
   api.addEventListener("execution_interrupted", drop);
   api.addEventListener("execution_success", async (ev) => {
     const pid = ev && ev.detail && ev.detail.prompt_id;
-    if (!pid || !zsPend) return;
-    const job = zsPend;
-    zsPend = null;
-    let autoOn = true;
-    try {
-      const v = localStorage.getItem("luori_autosave");
-      if (v === "0" || v === "1") autoOn = v === "1";
-    } catch (e) { }
-    if (!autoOn) return;
-    if (job.at && Date.now() - job.at > 600000) return;
-    try {
-      const res = await api.fetchApi("/luori/k2/gallery", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          prompt: job.text,
-          seed: job.seed || "",
-          source: job.source,
-          rarity: "",
-          prompt_id: pid,
-          require_image: true,
-          node_id: job.nodeId,
-        }),
-      });
-      let info = null;
-      try { info = await res.json(); } catch (e) { }
-      if (info && info.skipped === "no_image") zsHint(job.nodeId, "没有出图，未存进词图库");
-      else if (info && info.skipped === "unused") zsHint(job.nodeId, "输出没接线，未存进词图库");
-      else if (info && info.error === "full") zsHint(job.nodeId, "词图库已满 1000 条，未存档");
-      else if (res && res.status === 201) zsHint(job.nodeId, "");
-    } catch (e) { }
+    if (!pid || !ZS_PENDING.size) return;
+    const jobs = Array.from(ZS_PENDING.values());
+    ZS_PENDING.clear();
+    if (await backendOn()) return;
+    for (const job of jobs) {
+      if (job.at && Date.now() - job.at > 600000) continue;
+      try {
+        const res = await api.fetchApi("/luori/k2/gallery", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            prompt: job.text,
+            seed: job.seed || "",
+            source: job.source,
+            rarity: "",
+            prompt_id: pid,
+            require_image: true,
+            node_id: job.nodeId,
+          }),
+        });
+        let info = null;
+        try { info = await res.json(); } catch (e) { }
+        if (info && info.skipped === "no_image") zsHint(job.nodeId, "没有出图，未存进落日图库");
+        else if (info && info.skipped === "unused") zsHint(job.nodeId, "输出没接线，未存进落日图库");
+        else if (info && info.error === "full") zsHint(job.nodeId, "落日图库已满，未存档");
+        else if (res && res.status === 201) zsHint(job.nodeId, "");
+      } catch (e) { }
+    }
   });
 };
 
@@ -1406,7 +1418,7 @@ function buildDrawerPanel(node) {
   const bCopy = el("button", "zs-btn", "复制");
   const bSfx = el("button", "zs-btn", "音效");
   const bTheme = el("button", "zs-btn", "配色");
-  const bGal = el("button", "zs-btn zs-neon", "词图库");
+  const bGal = el("button", "zs-btn zs-neon", "落日图库");
   const bHist = el("button", "zs-btn", "历史 0");
   bHist.type = "button";
   const histBox = el("div", "zs-histbox");
@@ -1489,12 +1501,8 @@ function buildDrawerPanel(node) {
   };
 
   bGal.onclick = () => {
-    if (typeof window.__k2GalleryOpen === "function") {
-      window.__k2GalleryOpen({ hideReuse: true });
-    } else {
-      bGal.textContent = "先开抽卡节点";
-      setTimeout(() => { bGal.textContent = "词图库"; }, 1200);
-    }
+    try { window.open(window.location.origin + "/luori", "luori-gallery"); }
+    catch (e) { bGal.textContent = "打开失败"; setTimeout(() => { bGal.textContent = "落日图库"; }, 1200); }
   };
 
   const paintBar = () => {
@@ -2406,13 +2414,13 @@ function install(node) {
         if (node.properties.__zsHist.length > 20) {
           node.properties.__zsHist.splice(0, node.properties.__zsHist.length - 20);
         }
-        zsPend = {
+        ZS_PENDING.set(node.id, {
           text: text,
           seed: sd ? String(sd) : "",
           source: "文生图",
           nodeId: node.id,
           at: Date.now(),
-        };
+        });
         zsBeep();
         if (typeof node.__zsPaintBar === "function") node.__zsPaintBar();
       } catch (e) { }

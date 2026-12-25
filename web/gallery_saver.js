@@ -35,12 +35,10 @@ const hook = () => {
     const node = String(detail.node != null ? detail.node : field(out, detail, "gallery_node"));
     const cls = node ? nodeClass(node) : "";
     if (cls && cls !== SAVER_CLASS) return;
-    try {
-      if (auto && localStorage.getItem("luori_autosave") === "0") return;
-    } catch (e) { }
     const pid = String((detail && detail.prompt_id) || "");
     PENDING.set(node + "|" + pid + "|" + (text.slice(0, 48) || "auto"), {
       prompt: text,
+      auto: auto,
       seed: field(out, detail, "gallery_seed"),
       source: field(out, detail, "gallery_source") || "手动存档",
       at: Date.now(),
@@ -51,13 +49,27 @@ const hook = () => {
   api.addEventListener("execution_error", drop);
   api.addEventListener("execution_interrupted", drop);
 
+  let backendAutoPromise = null;
+  const backendAutoOn = () => {
+    if (!backendAutoPromise) {
+      backendAutoPromise = fetch("/luori/api/settings", { cache: "no-store" })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d) => !!(d && d.settings && d.settings.auto_collect))
+        .catch(() => false);
+      setTimeout(() => { backendAutoPromise = null; }, 30000);
+    }
+    return backendAutoPromise;
+  };
+
   api.addEventListener("execution_success", async (ev) => {
     const pid = ev && ev.detail && ev.detail.prompt_id;
     if (!PENDING.size) return;
     const jobs = Array.from(PENDING.values());
     PENDING.clear();
     if (!pid) return;
+    const skipAuto = await backendAutoOn();
     for (const job of jobs) {
+      if (skipAuto && job.auto) continue;
       if (Date.now() - job.at > TTL) continue;
       try {
         const res = await api.fetchApi("/luori/k2/gallery", {

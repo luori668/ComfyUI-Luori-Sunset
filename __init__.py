@@ -7,6 +7,7 @@ from .nodes_zimage import (
 from .nodes_nsfw import SunsetNSPromptSelector
 from .nodes_lr import SunsetLRPromptBuilder
 from . import k2_gallery
+from . import gallery_web
 from .nodes_gallery_save import LuoriGallerySaver
 from .nodes_yao import LuoriPhotosetNode
 
