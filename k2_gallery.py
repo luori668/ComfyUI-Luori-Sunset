@@ -427,12 +427,19 @@ def restore_backup(name):
             except GalleryDataError:
                 keep = INDEX.parent / ("gallery.corrupt-" + time.strftime("%Y%m%d-%H%M%S") + ".json")
                 keep.write_bytes(cur_raw)
-        temp = INDEX.with_name("gallery.tmp.json")
-        with open(temp, "wb") as handle:
-            handle.write(raw)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temp, INDEX)
+        temp = INDEX.with_name("gallery.tmp.%s.json" % uuid.uuid4().hex)
+        try:
+            with open(temp, "wb") as handle:
+                handle.write(raw)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temp, INDEX)
+        finally:
+            try:
+                if temp.exists():
+                    temp.unlink()
+            except OSError:
+                pass
         _BROKEN["broken"] = False
         _BROKEN["sig"] = None
         _BROKEN["msg"] = ""
@@ -2681,6 +2688,12 @@ def remove_items(item_ids, mode="keep", respect_trash_setting=True):
         want = set(ids)
         moving = [r for r in data.get("items", []) if r.get("id") in want]
         keep = [r for r in data.get("items", []) if r.get("id") not in want]
+        titems_new = list(titems_old)
+        if purge:
+            main_ids = {r.get("id") for r in moving}
+            moving += [r for r in titems_old if r.get("id") in want and r.get("id") not in main_ids]
+            titems_new = [r for r in titems_old if r.get("id") not in want]
+            tdata["items"] = titems_new
         if not moving:
             raise KeyError(ids[0] if ids else "")
         moved_ids = [r.get("id") for r in moving]
@@ -2702,8 +2715,20 @@ def remove_items(item_ids, mode="keep", respect_trash_setting=True):
                 raise
             return {"removed": moved_ids[0] if len(moved_ids) == 1 else len(moved_ids), "ids": moved_ids,
                     "count": len(moved_ids), "purged": False, "trashed": True, "moved": len(moved_ids)}
-        _write(data)
-        all_other = keep + titems_old
+        t_changed = bool(purge and len(titems_new) != len(titems_old))
+        if t_changed:
+            _write_trash(tdata)
+        try:
+            _write(data)
+        except Exception:
+            if t_changed:
+                tdata["items"] = titems_old
+                try:
+                    _write_trash(tdata)
+                except Exception:
+                    pass
+            raise
+        all_other = keep + titems_new
         unlink_library_files(moving, all_other)
         out_deleted = 0
         if purge:

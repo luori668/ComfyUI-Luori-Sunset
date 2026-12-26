@@ -1165,38 +1165,40 @@ async def api_workflow(request):
         return web.json_response({"error": "not_found"}, status=404)
     imgs = kg._row_images(row)
     ent = imgs[idx] if idx < len(imgs) else (imgs[0] if imgs else {})
-    loc = kg._locate_image(row, ent)
-    wf = None
-    api_prompt = None
-    meta_texts = {}
-    if loc and loc.is_file():
-        if loc.parent == kg.UPLOADS.resolve() or loc.parent == kg.UPLOADS:
-            side = loc.parent / (loc.name + ".meta.json")
-            if side.is_file():
-                try:
-                    s = json.loads(side.read_text(encoding="utf-8"))
-                    if isinstance(s, dict):
-                        wf = _read_json_field(s.get("workflow"))
-                        api_prompt = _read_json_field(s.get("prompt"))
-                except Exception:
-                    pass
-        try:
-            with Image.open(loc) as im:
-                info = dict(im.info or {})
-            lower_map = {str(k).lower(): v for k, v in info.items()}
-            if wf is None:
-                wf = _read_json_field(lower_map.get("workflow"))
-            if api_prompt is None:
-                api_prompt = _read_json_field(lower_map.get("prompt"))
-            for k, v in info.items():
-                if k in ("workflow", "prompt"):
-                    continue
-                if isinstance(v, (str, int, float)) and str(v).strip():
-                    meta_texts[str(k)] = str(v)[:3000]
-        except Exception:
-            pass
-    return web.json_response({"workflow": wf, "api_prompt": api_prompt, "meta": meta_texts,
-                              "file": str(loc) if loc else ""}, headers={"Cache-Control": "no-store"})
+    def _work():
+        loc = kg._locate_image(row, ent)
+        wf = None
+        api_prompt = None
+        meta_texts = {}
+        if loc and loc.is_file():
+            if loc.parent == kg.UPLOADS.resolve() or loc.parent == kg.UPLOADS:
+                side = loc.parent / (loc.name + ".meta.json")
+                if side.is_file():
+                    try:
+                        s = json.loads(side.read_text(encoding="utf-8"))
+                        if isinstance(s, dict):
+                            wf = _read_json_field(s.get("workflow"))
+                            api_prompt = _read_json_field(s.get("prompt"))
+                    except Exception:
+                        pass
+            try:
+                with Image.open(loc) as im:
+                    info = dict(im.info or {})
+                lower_map = {str(k).lower(): v for k, v in info.items()}
+                if wf is None:
+                    wf = _read_json_field(lower_map.get("workflow"))
+                if api_prompt is None:
+                    api_prompt = _read_json_field(lower_map.get("prompt"))
+                for k, v in info.items():
+                    if k in ("workflow", "prompt"):
+                        continue
+                    if isinstance(v, (str, int, float)) and str(v).strip():
+                        meta_texts[str(k)] = str(v)[:3000]
+            except Exception:
+                pass
+        return {"workflow": wf, "api_prompt": api_prompt, "meta": meta_texts,
+                "file": str(loc) if loc else ""}
+    return web.json_response(await asyncio.to_thread(_work), headers={"Cache-Control": "no-store"})
 
 
 async def api_open_folder(request):
@@ -1846,14 +1848,16 @@ async def api_similar_groups(request):
 
 
 async def api_backups_info(request):
-    info = kg.backup_info()
+    info = await asyncio.to_thread(kg.backup_info)
     info["ok"] = True
     return web.json_response(info, headers={"Cache-Control": "no-store"})
 
 
 async def api_backups_create(request):
-    res = kg.create_manual_backup()
-    info = kg.backup_info()
+    def _work():
+        res = kg.create_manual_backup()
+        return res, kg.backup_info()
+    res, info = await asyncio.to_thread(_work)
     info["ok"] = True
     info["created"] = bool(res.get("created"))
     info["message"] = res.get("message") or ("已创建备份 " + str(res.get("name") or ""))
@@ -1865,8 +1869,11 @@ async def api_backups_restore(request):
         body = await request.json()
     except Exception:
         return web.json_response({"ok": False, "error": "bad_request"}, status=400)
-    res = kg.restore_backup(str((body or {}).get("name") or ""))
-    info = kg.backup_info()
+    name = str((body or {}).get("name") or "")
+    def _work():
+        res = kg.restore_backup(name)
+        return res, kg.backup_info()
+    res, info = await asyncio.to_thread(_work)
     info.update(res)
     info["ok"] = True
     return web.json_response(info, headers={"Cache-Control": "no-store"})
