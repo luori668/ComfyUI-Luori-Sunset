@@ -1702,6 +1702,15 @@ function buildPanel(node) {
     closeGallery();
   };
 
+  let galleryUseTrash = true;
+  const fetchTrashPref = async () => {
+    try {
+      const s = await gReq("/luori/api/settings");
+      if (s && s.settings && typeof s.settings.use_trash === "boolean") galleryUseTrash = s.settings.use_trash;
+    } catch (e) { }
+    return galleryUseTrash;
+  };
+
   const gRemove = async (item, purge) => {
     await gReq("/luori/k2/gallery/" + encodeURIComponent(item.id) + (purge ? "?mode=purge" : ""), { method: "DELETE" });
     galleryItems = galleryItems.filter((x) => x.id !== item.id);
@@ -2166,17 +2175,18 @@ function buildPanel(node) {
       win.appendChild(full);
     };
 
-    const askDelete = (item) => {
+    const askDelete = async (item) => {
+      const useTrash = await fetchTrashPref();
       const old = win.querySelector(".k2g-conf");
       if (old) old.remove();
       const conf = el("div", "k2g-conf");
       const box = el("div", "k2g-cbox");
       const title = el("div", "k2g-ct", "删除这一条？");
-      const desc = el("p", "k2g-cp", "提示词和缩略图会一起删除，此操作不可恢复。");
+      const desc = el("p", "k2g-cp", useTrash ? "提示词和缩略图将移入回收站，可在落日图库网页「回收站」里恢复。" : "回收站已关闭：点「只删存档」会直接删除库内副本和缩略图，此操作不可恢复。");
       const note = el("div", "k2g-cw", "也可以选择同时删除 output 里的原图。删掉就无法恢复，且可能被其他工作流共用。");
       const bar2 = el("div", "k2g-cb");
       const cancel = el("button", "k2g-btn", "取消");
-      const keep = el("button", "k2g-btn", "只删存档");
+      const keep = el("button", "k2g-btn", useTrash ? "移入回收站" : "只删存档");
       const purge = el("button", "k2g-btn dg", "连原图一起删");
       cancel.type = keep.type = purge.type = "button";
       cancel.onclick = () => conf.remove();
@@ -2203,14 +2213,15 @@ function buildPanel(node) {
       win.appendChild(conf);
     };
 
-    const askDeleteMany = (ids) => {
+    const askDeleteMany = async (ids) => {
+      const useTrash = await fetchTrashPref();
       const old = win.querySelector(".k2g-conf");
       if (old) old.remove();
       const conf = el("div", "k2g-conf");
       const box = el("div", "k2g-cbox");
       const title = el("div", "k2g-ct", "删除选中的 " + ids.length + " 条？");
-      const desc = el("p", "k2g-cp", "提示词和缩略图会一起删除，此操作不可恢复。");
-      const note = el("div", "k2g-cw", "只删存档，不动 output 里的原图。");
+      const desc = el("p", "k2g-cp", useTrash ? "提示词和缩略图将移入回收站，可在落日图库网页「回收站」里恢复。" : "回收站已关闭：将直接删除库内副本和缩略图，此操作不可恢复。");
+      const note = el("div", "k2g-cw", "不动 output 里的原图。");
       const bar2 = el("div", "k2g-cb");
       const cancel = el("button", "k2g-btn", "取消");
       const go = el("button", "k2g-btn dg", "确认删除");
@@ -2219,18 +2230,22 @@ function buildPanel(node) {
       go.onclick = async () => {
         go.disabled = true;
         go.textContent = "删除中…";
-        let ok = 0;
-        for (const id of ids) {
-          try {
-            await gReq("/luori/k2/gallery/" + encodeURIComponent(id) + "?mode=keep", { method: "DELETE" });
-            galleryItems = galleryItems.filter((x) => x.id !== id);
-            gallerySel.delete(id);
-            ok += 1;
-          } catch (e) { }
+        try {
+          const res = await gReq("/luori/k2/gallery/delete_batch", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ ids, mode: "keep" }),
+          });
+          const removedIds = Array.isArray(res.ids) ? res.ids : ids;
+          const removedSet = new Set(removedIds);
+          galleryItems = galleryItems.filter((x) => !removedSet.has(x.id));
+          for (const id of removedSet) gallerySel.delete(id);
+          conf.remove();
+          render();
+        } catch (e) {
+          go.textContent = "删除失败，点此重试";
+          go.disabled = false;
         }
-        go.textContent = "已删 " + ok + " 条";
-        conf.remove();
-        render();
       };
       bar2.append(cancel, go);
       box.append(title, desc, note, bar2);
@@ -2463,6 +2478,7 @@ function buildPanel(node) {
     const load = async () => {
       try {
         const data = await gReq("/luori/k2/gallery");
+        if (typeof data.use_trash === "boolean") galleryUseTrash = data.use_trash;
         galleryItems = Array.isArray(data.items) ? data.items : [];
         updateCount(data.total ?? galleryItems.length, data.limit ?? 1000, data.warn ?? 950, data.bytes ?? 0);
         render();

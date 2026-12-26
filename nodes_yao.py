@@ -77,7 +77,7 @@ class LuoriPhotosetNode:
             label = "随机"
 
         meta = LIB.meta(k)
-        text = LIB.prompt(k, clean=False)
+        text = LIB.prompt(k, clean=bool(clean_text))
         trg = (trigger or "").strip().strip(",").strip()
         if trg and trigger_on:
             text = f"{trg}, {text}"

@@ -39,6 +39,7 @@ const hook = () => {
     PENDING.set(node + "|" + pid + "|" + (text.slice(0, 48) || "auto"), {
       prompt: text,
       auto: auto,
+      pid: pid,
       seed: field(out, detail, "gallery_seed"),
       source: field(out, detail, "gallery_source") || "手动存档",
       at: Date.now(),
@@ -52,7 +53,7 @@ const hook = () => {
   let backendAutoPromise = null;
   const backendAutoOn = () => {
     if (!backendAutoPromise) {
-      backendAutoPromise = fetch("/luori/api/settings", { cache: "no-store" })
+      backendAutoPromise = api.fetchApi("/luori/api/settings", { cache: "no-store" })
         .then((r) => (r.ok ? r.json() : null))
         .then((d) => !!(d && d.settings && d.settings.auto_collect))
         .catch(() => false);
@@ -63,10 +64,16 @@ const hook = () => {
 
   api.addEventListener("execution_success", async (ev) => {
     const pid = ev && ev.detail && ev.detail.prompt_id;
-    if (!PENDING.size) return;
-    const jobs = Array.from(PENDING.values());
-    PENDING.clear();
-    if (!pid) return;
+    if (!PENDING.size || !pid) return;
+    const jobs = [];
+    for (const [k, job] of PENDING) {
+      const mine = job.pid ? job.pid === pid : true;
+      if (mine || Date.now() - job.at > TTL) {
+        PENDING.delete(k);
+        if (mine) jobs.push(job);
+      }
+    }
+    if (!jobs.length) return;
     const skipAuto = await backendAutoOn();
     for (const job of jobs) {
       if (skipAuto && job.auto) continue;

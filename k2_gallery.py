@@ -1,4 +1,8 @@
 import asyncio
+import copy
+import gc
+import gzip
+import hashlib
 import io
 import json
 import os
@@ -39,17 +43,67 @@ _DEFAULT_SETTINGS = {
     "mode": "auto",
     "limit": 10000,
     "copy_original": True,
+    "store_mode": "lossless",
     "include_preview": False,
     "use_trash": True,
     "delete_output": False,
+    "trash_auto_days": 0,
     "nsfw_blur": False,
     "manual_default_badge": "",
     "auto_nsfw_detect": True,
     "nsfw_score_threshold": 0.9,
+    "nsfw_use_cpu": False,
+    "nsfw_when_idle": False,
 }
+
+_SETTINGS_CACHE = {"sig": None, "data": None}
+
+
+def _settings_sig():
+    try:
+        st = SETTINGS_FILE.stat()
+        return (str(SETTINGS_FILE), int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return (str(SETTINGS_FILE), None, 0)
+
+
+def _normalize_settings(s, store_explicit=None):
+    s["auto_collect"] = bool(s["auto_collect"])
+    s["mode"] = "staged" if s["mode"] == "staged" else "auto"
+    sm = str(s.get("store_mode") or "").lower()
+    if store_explicit is False:
+        sm = "lossless" if s.get("copy_original") else "webp"
+    if sm not in ("lossless", "webp", "link"):
+        sm = "lossless" if s.get("copy_original", True) else "webp"
+    s["store_mode"] = sm
+    s["copy_original"] = (sm == "lossless")
+    s["include_preview"] = bool(s["include_preview"])
+    s["use_trash"] = bool(s["use_trash"])
+    s["delete_output"] = bool(s["delete_output"])
+    s["nsfw_blur"] = bool(s["nsfw_blur"])
+    s["manual_default_badge"] = re.sub(r"\s+", "", str(s.get("manual_default_badge") or ""))[:16]
+    s["auto_nsfw_detect"] = bool(s["auto_nsfw_detect"])
+    s["nsfw_use_cpu"] = bool(s.get("nsfw_use_cpu"))
+    s["nsfw_when_idle"] = bool(s.get("nsfw_when_idle"))
+    try:
+        s["nsfw_score_threshold"] = min(0.99, max(0.5, float(s["nsfw_score_threshold"])))
+    except Exception:
+        s["nsfw_score_threshold"] = 0.9
+    try:
+        s["limit"] = max(0, int(s["limit"]))
+    except Exception:
+        s["limit"] = 10000
+    try:
+        s["trash_auto_days"] = min(3650, max(0, int(s.get("trash_auto_days") or 0)))
+    except Exception:
+        s["trash_auto_days"] = 0
+    return s
 
 
 def get_settings():
+    sig = _settings_sig()
+    if _SETTINGS_CACHE["sig"] == sig and _SETTINGS_CACHE["data"] is not None:
+        return dict(_SETTINGS_CACHE["data"])
     s = dict(_DEFAULT_SETTINGS)
     try:
         if SETTINGS_FILE.is_file():
@@ -60,23 +114,9 @@ def get_settings():
                         s[k] = raw[k]
     except Exception:
         pass
-    s["auto_collect"] = bool(s["auto_collect"])
-    s["mode"] = "staged" if s["mode"] == "staged" else "auto"
-    s["copy_original"] = bool(s["copy_original"])
-    s["include_preview"] = bool(s["include_preview"])
-    s["use_trash"] = bool(s["use_trash"])
-    s["delete_output"] = bool(s["delete_output"])
-    s["nsfw_blur"] = bool(s["nsfw_blur"])
-    s["manual_default_badge"] = re.sub(r"\s+", "", str(s.get("manual_default_badge") or ""))[:16]
-    s["auto_nsfw_detect"] = bool(s["auto_nsfw_detect"])
-    try:
-        s["nsfw_score_threshold"] = min(0.99, max(0.5, float(s["nsfw_score_threshold"])))
-    except Exception:
-        s["nsfw_score_threshold"] = 0.9
-    try:
-        s["limit"] = max(0, int(s["limit"]))
-    except Exception:
-        s["limit"] = 10000
+    s = _normalize_settings(s)
+    _SETTINGS_CACHE["sig"] = _settings_sig()
+    _SETTINGS_CACHE["data"] = dict(s)
     return s
 
 
@@ -87,11 +127,20 @@ def update_settings(patch):
             for k in _DEFAULT_SETTINGS:
                 if k in patch:
                     cur[k] = patch[k]
+        store_explicit = None
+        if isinstance(patch, dict):
+            if "store_mode" in patch:
+                store_explicit = True
+            elif "copy_original" in patch:
+                store_explicit = False
+        cur = _normalize_settings(cur, store_explicit=store_explicit)
         _ensure()
         tmp = SETTINGS_FILE.with_name("settings.tmp.json")
         tmp.write_text(json.dumps(cur, ensure_ascii=False, indent=1), encoding="utf-8")
         os.replace(tmp, SETTINGS_FILE)
-    return get_settings()
+        _SETTINGS_CACHE["sig"] = _settings_sig()
+        _SETTINGS_CACHE["data"] = dict(cur)
+    return dict(cur)
 
 
 def _ensure():
@@ -104,50 +153,462 @@ def _empty():
     return {"version": 1, "items": []}
 
 
-def _read():
-    _ensure()
-    if not INDEX.is_file():
-        return _empty()
+class GalleryDataError(RuntimeError):
+    def __init__(self, message, code="index_broken"):
+        super().__init__(message)
+        self.code = code
+
+
+MAX_BACKUPS = 20
+BACKUP_INTERVAL_SEC = 60
+_CACHE = {"sig": None, "data": None}
+_BROKEN = {"broken": False, "sig": None, "msg": ""}
+_MAIN_MAP = {"ref": None, "map": {}}
+_TRASH_CACHE = {"sig": None, "data": None}
+_TRASH_BROKEN = {"broken": False, "sig": None, "msg": "", "quarantined_sig": None}
+_TRASH_MAP = {"ref": None, "map": {}}
+_BACKUP_TRACK = {"last_ts": 0.0}
+_CACHE_LOCK = threading.RLock()
+
+
+def _index_sig():
     try:
-        data = json.loads(INDEX.read_text(encoding="utf-8"))
-    except Exception:
-        return _empty()
+        st = INDEX.stat()
+        return (int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return None
+
+
+def _parse_index_bytes(raw):
+    try:
+        text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw)
+        data = json.loads(text)
+    except Exception as exc:
+        raise GalleryDataError("gallery.json 解析失败（文件可能损坏）：%s" % str(exc)[:100]) from exc
     if not isinstance(data, dict) or not isinstance(data.get("items"), list):
-        return _empty()
+        raise GalleryDataError("gallery.json 结构不正确（缺少 items 列表）")
     return data
 
 
-def _write(data):
+def _mark_broken(msg, sig):
+    first = not _BROKEN["broken"]
+    _BROKEN["broken"] = True
+    _BROKEN["sig"] = sig
+    _BROKEN["msg"] = msg
+    _CACHE["sig"] = None
+    _CACHE["data"] = None
+    if first:
+        print("[Luori图库] " + msg + "。已启用写保护，禁止用空数据覆盖原 gallery.json；可在图库「设置 → 数据备份」中从历史备份恢复。", flush=True)
+
+
+def _read_cached_locked():
     _ensure()
-    temp = INDEX.with_name("gallery.tmp.json")
-    with open(temp, "w", encoding="utf-8", newline="\n") as handle:
-        handle.write(json.dumps(data, ensure_ascii=False, indent=1))
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(temp, INDEX)
+    sig = _index_sig()
+    if _BROKEN["broken"]:
+        if sig is not None and sig != _BROKEN["sig"]:
+            data = _parse_index_bytes(INDEX.read_bytes())
+            _BROKEN["broken"] = False
+            _BROKEN["sig"] = None
+            _BROKEN["msg"] = ""
+            _CACHE["sig"] = _index_sig()
+            _CACHE["data"] = data
+            return data
+        raise GalleryDataError("gallery.json 当前处于损坏保护状态，已禁止写入覆盖；请在图库设置里从历史备份恢复，或手动修复该文件")
+    if sig is None:
+        if not INDEX.exists():
+            _CACHE["sig"] = None
+            _CACHE["data"] = _empty()
+            return _CACHE["data"]
+        raise GalleryDataError("无法读取 gallery.json（文件不可访问）")
+    if _CACHE["sig"] == sig and _CACHE["data"] is not None:
+        return _CACHE["data"]
+    try:
+        data = _parse_index_bytes(INDEX.read_bytes())
+    except GalleryDataError as exc:
+        _mark_broken(str(exc), _index_sig())
+        raise
+    except OSError as exc:
+        raise GalleryDataError("读取 gallery.json 失败：%s" % str(exc)[:100]) from exc
+    _CACHE["sig"] = _index_sig() or sig
+    _CACHE["data"] = data
+    return data
+
+
+def _read():
+    ref = _read_cached()
+    return copy.deepcopy(ref)
+
+
+def _cow_row_locked(item_id, is_trash=False):
+    cur = _trash_loaded_locked() if is_trash else _read_cached_locked()
+    items = cur.get("items", [])
+    for i, row in enumerate(items):
+        if row.get("id") == item_id:
+            new_items = list(items)
+            new_row = dict(row)
+            new_items[i] = new_row
+            new_data = dict(cur)
+            new_data["items"] = new_items
+            return new_data, new_row
+    return None, None
+
+
+def _read_cached():
+    with _CACHE_LOCK:
+        return _read_cached_locked()
+
+
+def _backup_dir():
+    return INDEX.parent / "backups"
+
+
+def _list_backup_files():
+    d = _backup_dir()
+    if not d.is_dir():
+        return []
+    return sorted(d.glob("gallery-*.json.gz"), key=lambda p: p.name, reverse=True)
+
+
+def _write_gz_backup(raw_bytes, tag=""):
+    d = _backup_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(raw_bytes).hexdigest()[:8]
+    ts = time.time()
+    stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(ts)) + ("-%03d" % (int(ts * 1000) % 1000))
+    stem = "gallery-%s-%s" % (stamp, digest)
+    if tag:
+        stem += "-" + tag
+    dest = d / (stem + ".json.gz")
+    if dest.exists():
+        return dest, False
+    gz_bytes = gzip.compress(raw_bytes, compresslevel=6, mtime=0)
+    tmp = d / ("_tmp_" + uuid.uuid4().hex + ".gz")
+    tmp.write_bytes(gz_bytes)
+    os.replace(tmp, dest)
+    files = _list_backup_files()
+    for old in files[MAX_BACKUPS:]:
+        try:
+            old.unlink()
+        except OSError:
+            pass
+    return dest, True
+
+
+def _backup_before_write(force=False, dedupe=True):
+    if not INDEX.is_file():
+        return False
+    now = time.time()
+    if not force and now - _BACKUP_TRACK["last_ts"] < BACKUP_INTERVAL_SEC:
+        return False
+    raw = INDEX.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()[:8]
+    files = _list_backup_files()
+    if dedupe and files and ("-%s" % digest) in files[0].name:
+        _BACKUP_TRACK["last_ts"] = now
+        return False
+    _write_gz_backup(raw)
+    _BACKUP_TRACK["last_ts"] = time.time()
+    return True
+
+
+def _write(data, force_backup=False):
+    if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+        raise GalleryDataError("拒绝写入格式不正确的数据到 gallery.json")
+    _ensure()
+    with _CACHE_LOCK:
+        if _BROKEN["broken"]:
+            if _index_sig() != _BROKEN["sig"]:
+                _read_cached_locked()
+            if _BROKEN["broken"]:
+                raise GalleryDataError("gallery.json 处于损坏写保护状态，本次写入已被拒绝（保护原文件不被空数据覆盖）")
+        if INDEX.is_file():
+            cur_sig = _index_sig()
+            if _CACHE["sig"] != cur_sig or _CACHE["data"] is None:
+                try:
+                    _parse_index_bytes(INDEX.read_bytes())
+                except GalleryDataError as exc:
+                    _mark_broken(str(exc), _index_sig())
+                    raise GalleryDataError("写入前检测到 gallery.json 已损坏，已拒绝覆盖原文件：%s" % str(exc)[:80]) from exc
+    payload = json.dumps(data, ensure_ascii=False, indent=1).encode("utf-8")
+    temp = INDEX.with_name("gallery.tmp.%s.json" % uuid.uuid4().hex)
+    try:
+        _backup_before_write(force=force_backup, dedupe=not force_backup)
+        with open(temp, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp, INDEX)
+    finally:
+        try:
+            if temp.exists():
+                temp.unlink()
+        except OSError:
+            pass
+    with _CACHE_LOCK:
+        _CACHE["sig"] = _index_sig()
+        _CACHE["data"] = data
+
+
+def create_manual_backup():
+    with _save_lock, _CACHE_LOCK:
+        if _BROKEN["broken"]:
+            raise GalleryDataError("gallery.json 当前处于损坏保护状态，无法生成有效备份，请直接恢复历史备份")
+        if not INDEX.is_file():
+            raise GalleryDataError("gallery.json 尚未生成，没有可备份的数据")
+        raw = INDEX.read_bytes()
+        _parse_index_bytes(raw)
+        digest = hashlib.sha256(raw).hexdigest()[:8]
+        files = _list_backup_files()
+        if files and ("-%s" % digest) in files[0].name:
+            return {"created": False, "message": "当前数据与最新一份备份完全相同，未重复备份"}
+        dest, created = _write_gz_backup(raw, tag="manual")
+        _BACKUP_TRACK["last_ts"] = time.time()
+        msg = "已生成手动备份" if created else "相同内容备份已存在，未重复生成"
+        return {"created": created, "name": dest.name, "size": dest.stat().st_size, "message": msg}
+
+
+def backup_info():
+    files = _list_backup_files()
+    items = []
+    total = 0
+    for f in files:
+        try:
+            st = f.stat()
+        except OSError:
+            continue
+        total += st.st_size
+        created = ""
+        m = re.match(r"^gallery-(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})-", f.name)
+        if m:
+            created = "%s-%s-%s %s:%s:%s" % m.groups()
+        items.append({"name": f.name, "size": st.st_size, "created": created, "manual": "-manual" in f.name})
+    broken = bool(_BROKEN["broken"])
+    broken_msg = _BROKEN["msg"] or ""
+    if INDEX.is_file():
+        try:
+            _parse_index_bytes(INDEX.read_bytes())
+            broken = False
+            broken_msg = ""
+        except GalleryDataError as exc:
+            broken = True
+            broken_msg = broken_msg or str(exc)
+    tbi = trash_broken_info()
+    return {
+        "count": len(items),
+        "total_bytes": total,
+        "dir": str(_backup_dir()),
+        "max_backups": MAX_BACKUPS,
+        "broken": broken,
+        "broken_msg": broken_msg,
+        "trash_broken": tbi["broken"],
+        "trash_broken_msg": tbi["msg"],
+        "items": items,
+    }
+
+
+def restore_backup(name):
+    name = str(name or "")
+    if not re.fullmatch(r"gallery-\d{8}-\d{6}-\d{3}-[0-9a-f]{8}(?:-[a-z-]+)?\.json\.gz", name):
+        raise GalleryDataError("备份文件名不合法")
+    target = (_backup_dir() / name).resolve()
+    if not target.is_relative_to(_backup_dir().resolve()) or not target.is_file():
+        raise GalleryDataError("找不到所选备份文件")
+    with _save_lock, _CACHE_LOCK:
+        try:
+            raw = gzip.decompress(target.read_bytes())
+        except Exception as exc:
+            raise GalleryDataError("备份文件解压失败：%s" % str(exc)[:80]) from exc
+        data = _parse_index_bytes(raw)
+        if INDEX.is_file():
+            cur_raw = INDEX.read_bytes()
+            try:
+                _parse_index_bytes(cur_raw)
+                _write_gz_backup(cur_raw, tag="before-restore")
+            except GalleryDataError:
+                keep = INDEX.parent / ("gallery.corrupt-" + time.strftime("%Y%m%d-%H%M%S") + ".json")
+                keep.write_bytes(cur_raw)
+        temp = INDEX.with_name("gallery.tmp.json")
+        with open(temp, "wb") as handle:
+            handle.write(raw)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp, INDEX)
+        _BROKEN["broken"] = False
+        _BROKEN["sig"] = None
+        _BROKEN["msg"] = ""
+        _CACHE["sig"] = _index_sig()
+        _CACHE["data"] = data
+        return {"restored": True, "items": len(data.get("items") or []), "from": name}
+
+
+def _trash_sig():
+    try:
+        st = TRASH_FILE.stat()
+        return (int(st.st_mtime_ns), int(st.st_size))
+    except OSError:
+        return None
+
+
+def _parse_trash_bytes(raw):
+    try:
+        text = raw.decode("utf-8") if isinstance(raw, (bytes, bytearray)) else str(raw)
+        data = json.loads(text)
+    except Exception as exc:
+        raise GalleryDataError("trash.json 解析失败（回收站索引可能损坏）：%s" % str(exc)[:100], code="trash_broken") from exc
+    if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+        raise GalleryDataError("trash.json 结构不正确（缺少 items 列表）", code="trash_broken")
+    return data
+
+
+def _mark_trash_broken(msg, sig, raw=None):
+    first = not _TRASH_BROKEN["broken"] or _TRASH_BROKEN["sig"] != sig
+    _TRASH_BROKEN["broken"] = True
+    _TRASH_BROKEN["sig"] = sig
+    _TRASH_BROKEN["msg"] = msg
+    _TRASH_CACHE["sig"] = None
+    _TRASH_CACHE["data"] = None
+    if raw and _TRASH_BROKEN["quarantined_sig"] != sig:
+        _TRASH_BROKEN["quarantined_sig"] = sig
+        try:
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            keep = TRASH_FILE.parent / ("trash.corrupt-%s.json" % stamp)
+            n = 1
+            while keep.exists():
+                keep = TRASH_FILE.parent / ("trash.corrupt-%s-%d.json" % (stamp, n))
+                n += 1
+            keep.write_bytes(raw)
+            msg += "（已另存坏文件副本 %s）" % keep.name
+        except OSError:
+            pass
+    if first:
+        print("[Luori图库] " + msg + "。已启用写保护，禁止覆盖 trash.json；请修复该文件或联系备份恢复。", flush=True)
+        _TRASH_BROKEN["msg"] = msg
+
+
+def _trash_loaded_locked():
+    _ensure()
+    sig = _trash_sig()
+    if _TRASH_BROKEN["broken"]:
+        if sig is not None and sig != _TRASH_BROKEN["sig"]:
+            try:
+                raw = TRASH_FILE.read_bytes()
+                data = _parse_trash_bytes(raw)
+                _TRASH_BROKEN.update({"broken": False, "sig": None, "msg": ""})
+                _TRASH_CACHE["sig"] = _trash_sig()
+                _TRASH_CACHE["data"] = data
+                return data
+            except GalleryDataError as exc:
+                _mark_trash_broken(str(exc), _trash_sig())
+                raise
+        raise GalleryDataError("trash.json 当前处于损坏写保护状态，已禁止写入覆盖；请手动修复该文件后重试", code="trash_broken")
+    if sig is None:
+        if not TRASH_FILE.exists():
+            _TRASH_CACHE["sig"] = None
+            _TRASH_CACHE["data"] = {"version": 1, "items": []}
+            return _TRASH_CACHE["data"]
+        raise GalleryDataError("无法读取 trash.json（文件不可访问）", code="trash_broken")
+    if _TRASH_CACHE["sig"] == sig and _TRASH_CACHE["data"] is not None:
+        return _TRASH_CACHE["data"]
+    try:
+        raw = TRASH_FILE.read_bytes()
+        data = _parse_trash_bytes(raw)
+    except GalleryDataError as exc:
+        raw = None
+        try:
+            raw = TRASH_FILE.read_bytes()
+        except OSError:
+            pass
+        _mark_trash_broken(str(exc), _trash_sig(), raw)
+        raise
+    except OSError as exc:
+        raise GalleryDataError("读取 trash.json 失败：%s" % str(exc)[:100], code="trash_broken") from exc
+    _TRASH_CACHE["sig"] = _trash_sig() or sig
+    _TRASH_CACHE["data"] = data
+    return data
 
 
 def _read_trash():
-    _ensure()
-    if not TRASH_FILE.is_file():
-        return {"version": 1, "items": []}
-    try:
-        data = json.loads(TRASH_FILE.read_text(encoding="utf-8"))
-    except Exception:
-        return {"version": 1, "items": []}
-    if not isinstance(data, dict) or not isinstance(data.get("items"), list):
-        return {"version": 1, "items": []}
-    return data
+    with _CACHE_LOCK:
+        return copy.deepcopy(_trash_loaded_locked())
+
+
+def trash_items_cached():
+    with _CACHE_LOCK:
+        return list(_trash_loaded_locked().get("items", []))
+
+
+def trash_broken_info():
+    with _CACHE_LOCK:
+        try:
+            _trash_loaded_locked()
+            return {"broken": False, "msg": ""}
+        except GalleryDataError as exc:
+            return {"broken": True, "msg": str(exc) or _TRASH_BROKEN.get("msg") or ""}
+
+
+def find_row_fast(item_id):
+    item_id = str(item_id or "")
+    if not item_id:
+        return None, False
+    with _CACHE_LOCK:
+        data = _read_cached_locked()
+        if _MAIN_MAP["ref"] is not data:
+            _MAIN_MAP["map"] = {str(r.get("id")): r for r in data.get("items", []) if r.get("id")}
+            _MAIN_MAP["ref"] = data
+        row = _MAIN_MAP["map"].get(item_id)
+        if row is not None:
+            return row, False
+        tdata = _trash_loaded_locked()
+        if _TRASH_MAP["ref"] is not tdata:
+            _TRASH_MAP["map"] = {str(r.get("id")): r for r in tdata.get("items", []) if r.get("id")}
+            _TRASH_MAP["ref"] = tdata
+        trow = _TRASH_MAP["map"].get(item_id)
+        if trow is not None:
+            return trow, True
+        return None, False
 
 
 def _write_trash(data):
+    if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+        raise GalleryDataError("拒绝写入格式不正确的数据到 trash.json", code="trash_broken")
     _ensure()
-    temp = TRASH_FILE.with_name("trash.tmp.json")
-    with open(temp, "w", encoding="utf-8", newline="\n") as handle:
-        handle.write(json.dumps(data, ensure_ascii=False, indent=1))
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(temp, TRASH_FILE)
+    with _CACHE_LOCK:
+        if _TRASH_BROKEN["broken"]:
+            if _trash_sig() != _TRASH_BROKEN["sig"]:
+                _trash_loaded_locked()
+            if _TRASH_BROKEN["broken"]:
+                raise GalleryDataError("trash.json 处于损坏写保护状态，本次写入已被拒绝（保护原文件不被覆盖）", code="trash_broken")
+        if TRASH_FILE.is_file():
+            cur_sig = _trash_sig()
+            if _TRASH_CACHE["sig"] != cur_sig or _TRASH_CACHE["data"] is None:
+                try:
+                    _parse_trash_bytes(TRASH_FILE.read_bytes())
+                except GalleryDataError as exc:
+                    raw = None
+                    try:
+                        raw = TRASH_FILE.read_bytes()
+                    except OSError:
+                        pass
+                    _mark_trash_broken(str(exc), _trash_sig(), raw)
+                    raise GalleryDataError("写入前检测到 trash.json 已损坏，已拒绝覆盖原文件：%s" % str(exc)[:80], code="trash_broken") from exc
+    payload = json.dumps(data, ensure_ascii=False, indent=1).encode("utf-8")
+    temp = TRASH_FILE.with_name("trash.tmp.%s.json" % uuid.uuid4().hex)
+    try:
+        with open(temp, "wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temp, TRASH_FILE)
+    finally:
+        try:
+            if temp.exists():
+                temp.unlink()
+        except OSError:
+            pass
+    with _CACHE_LOCK:
+        _TRASH_CACHE["sig"] = _trash_sig()
+        _TRASH_CACHE["data"] = data
+        _TRASH_BROKEN.update({"broken": False, "sig": None, "msg": ""})
 
 
 def _now():
@@ -227,13 +688,77 @@ def _first_image(prompt_id):
 
 def _locate(row):
     image = row.get("image") or {}
-    if row.get("stored"):
-        target = (UPLOADS / row.get("stored")).resolve()
+    stored = row.get("stored")
+    if stored:
+        target = (UPLOADS / str(stored)).resolve()
         if target.is_relative_to(UPLOADS) and target.is_file():
             return target
-    if not image.get("filename"):
-        return None
-    return _output_path(image.get("filename"), image.get("subfolder"), image.get("type"))
+    if image.get("filename"):
+        got = _output_path(image.get("filename"), image.get("subfolder"), image.get("type"))
+        if got:
+            return got
+    for ent in _row_images(row):
+        st2 = ent.get("stored")
+        if st2:
+            t2 = (UPLOADS / str(st2)).resolve()
+            if t2.is_relative_to(UPLOADS) and t2.is_file():
+                return t2
+        if ent.get("filename"):
+            got2 = _output_path(ent.get("filename"), ent.get("subfolder"), ent.get("type"))
+            if got2:
+                return got2
+    return None
+
+
+def _row_file_names(rows):
+    stored_set, thumb_set = set(), set()
+    for row in rows or []:
+        for ent in _row_images(row):
+            if not isinstance(ent, dict):
+                continue
+            if ent.get("stored"):
+                stored_set.add(str(ent["stored"]))
+            if ent.get("thumb"):
+                thumb_set.add(str(ent["thumb"]))
+        if row.get("stored"):
+            stored_set.add(str(row["stored"]))
+        if row.get("thumb"):
+            thumb_set.add(str(row["thumb"]))
+    return stored_set, thumb_set
+
+
+def unlink_library_files(rows, keep_rows):
+    shared_stored, shared_thumbs = _row_file_names(keep_rows)
+    files_to_del, thumbs_to_del = _row_file_names(rows)
+    removed = 0
+    freed = 0
+    for name in files_to_del - shared_stored:
+        target = (UPLOADS / name).resolve()
+        if target.is_relative_to(UPLOADS.resolve()) and target.is_file():
+            try:
+                sz = target.stat().st_size
+                target.unlink()
+                removed += 1
+                freed += sz
+                side = target.parent / (target.name + ".meta.json")
+                if side.is_file():
+                    try:
+                        freed += side.stat().st_size
+                        side.unlink()
+                    except OSError:
+                        pass
+            except OSError:
+                pass
+    for name in thumbs_to_del - shared_thumbs:
+        target = (THUMBS / name).resolve()
+        if target.is_relative_to(THUMBS.resolve()) and target.is_file():
+            try:
+                freed += target.stat().st_size
+                target.unlink()
+                removed += 1
+            except OSError:
+                pass
+    return removed, freed
 
 
 def _row_images(row):
@@ -255,7 +780,9 @@ def _row_images(row):
 
 def _locate_image(row, entry):
     entry = entry or {}
-    stored = entry.get("stored") or row.get("stored")
+    imgs = _row_images(row)
+    is_cover = bool(imgs and (entry is imgs[0] or (len(imgs) == 1 and entry == imgs[0])))
+    stored = entry.get("stored") or (row.get("stored") if is_cover else "")
     if stored:
         target = (UPLOADS / str(stored)).resolve()
         if target.is_relative_to(UPLOADS) and target.is_file():
@@ -265,7 +792,9 @@ def _locate_image(row, entry):
         got = _output_path(fn, entry.get("subfolder"), entry.get("type"))
         if got:
             return got
-    return _locate(row)
+    if is_cover:
+        return _locate(row)
+    return None
 
 
 def _public(row):
@@ -306,8 +835,34 @@ def _dir_bytes(path):
     return total
 
 
+_DIR_BYTES_CACHE = {"ts": 0.0, "val": 0, "busy": False}
+_DIR_BYTES_LOCK = threading.Lock()
+
+
+def dir_bytes_cached(ttl=60.0):
+    now = time.time()
+    with _DIR_BYTES_LOCK:
+        fresh = now - _DIR_BYTES_CACHE["ts"] < ttl
+        if fresh or _DIR_BYTES_CACHE["busy"]:
+            return _DIR_BYTES_CACHE["val"]
+        _DIR_BYTES_CACHE["busy"] = True
+
+    def _refresh():
+        try:
+            val = _dir_bytes(THUMBS) + _dir_bytes(UPLOADS)
+            with _DIR_BYTES_LOCK:
+                _DIR_BYTES_CACHE["val"] = val
+                _DIR_BYTES_CACHE["ts"] = time.time()
+        finally:
+            with _DIR_BYTES_LOCK:
+                _DIR_BYTES_CACHE["busy"] = False
+
+    threading.Thread(target=_refresh, daemon=True, name="luori_dir_bytes").start()
+    return _DIR_BYTES_CACHE["val"]
+
+
 def list_payload():
-    data = _read()
+    data = _read_cached()
     items = [r for r in data.get("items", []) if not r.get("staged")]
     counts = {}
     for row in items:
@@ -325,7 +880,8 @@ def list_payload():
         "total": len(items),
         "limit": lim,
         "warn": int(lim * 0.95) if lim else 0,
-        "bytes": _dir_bytes(THUMBS) + _dir_bytes(UPLOADS),
+        "bytes": dir_bytes_cached(),
+        "use_trash": st["use_trash"],
     }
 
 
@@ -743,7 +1299,7 @@ def _write_webp_original(source, target, info):
         )
 
 
-def _single_image_entry(row_id, image, copy_original, start_idx=0):
+def _single_image_entry(row_id, image, copy_original, start_idx=0, store_mode=None):
     entry = {
         "filename": str(image.get("filename") or ""),
         "subfolder": str(image.get("subfolder") or ""),
@@ -769,8 +1325,11 @@ def _single_image_entry(row_id, image, copy_original, start_idx=0):
     except OSError:
         pass
     _ensure()
+    mode = str(store_mode or ("lossless" if copy_original else "webp"))
     try:
-        if copy_original:
+        if mode == "link":
+            entry["stored"] = ""
+        elif mode == "lossless":
             suffix = src.suffix.lower()
             if suffix not in _IMG_SUFFIXES:
                 suffix = ".png"
@@ -792,7 +1351,7 @@ def _single_image_entry(row_id, image, copy_original, start_idx=0):
     return entry
 
 
-def _build_image_entries(row_id, pid, allow_preview=False, copy_original=True, skip_keys=None, start_idx=0, ext=None):
+def _build_image_entries(row_id, pid, allow_preview=False, copy_original=True, skip_keys=None, start_idx=0, ext=None, store_mode=None):
     graph, entry = _prompt_graph(pid)
     if graph is None or entry is None:
         return []
@@ -854,7 +1413,7 @@ def _build_image_entries(row_id, pid, allow_preview=False, copy_original=True, s
         if key in skip_keys:
             continue
         skip_keys.add(key)
-        st_entry = _single_image_entry(row_id, item, copy_original, cur_idx)
+        st_entry = _single_image_entry(row_id, item, copy_original, cur_idx, store_mode=store_mode)
         if not st_entry:
             continue
         cur_idx += 1
@@ -929,6 +1488,7 @@ def add_item(prompt, seed="", source="", rarity="", prompt_id="", require_image=
                     str(existing.get("id")), pid,
                     allow_preview=(bool(existing.get("staged")) and st["include_preview"]),
                     copy_original=st["copy_original"],
+                    store_mode=st.get("store_mode"),
                     skip_keys=have,
                     start_idx=len(cur_imgs),
                     ext={"params": existing.get("params") or {}, "stages": existing.get("stages") or []},
@@ -958,11 +1518,12 @@ def add_item(prompt, seed="", source="", rarity="", prompt_id="", require_image=
                 allow_preview=(bool(staged) and st["include_preview"]),
                 copy_original=st["copy_original"],
                 ext=ext,
+                store_mode=st.get("store_mode"),
             )
         if image is _MISSING and pid and not auto_images:
             image = _first_image(pid)
         if not imgs and isinstance(image, dict) and image.get("filename"):
-            single = _single_image_entry(row_id, image, st["copy_original"])
+            single = _single_image_entry(row_id, image, st["copy_original"], store_mode=st.get("store_mode"))
             if single:
                 imgs = [single]
         if require_image and not imgs:
@@ -1070,6 +1631,10 @@ def nsfw_model_info():
         "model_dir": str(_nsfw_model_dir()),
         "auto_nsfw_detect": bool(s["auto_nsfw_detect"]),
         "threshold": s["nsfw_score_threshold"],
+        "loaded": _NSFW_CACHE["model"] is not None,
+        "device": _NSFW_CACHE.get("device") or "",
+        "use_cpu": bool(s["nsfw_use_cpu"]),
+        "when_idle": bool(s["nsfw_when_idle"]),
         "source": st.get("source") or "",
         "file": st.get("file") or "",
         "file_done": int(st.get("file_done") or 0),
@@ -1206,16 +1771,27 @@ async def prepare_nsfw_model_async():
 
 
 def _get_nsfw_model_sync():
+    import torch
+    want_cpu = bool(get_settings().get("nsfw_use_cpu"))
     if _NSFW_CACHE["model"] is not None:
+        cur_dev = _NSFW_CACHE["device"] or "cpu"
+        want_dev = "cpu" if want_cpu else ("cuda" if torch.cuda.is_available() else "cpu")
+        if want_cpu and cur_dev != "cpu":
+            try:
+                _NSFW_CACHE["model"].to("cpu")
+                _NSFW_CACHE["device"] = "cpu"
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
         return _NSFW_CACHE["proc"], _NSFW_CACHE["model"], _NSFW_CACHE["device"], _NSFW_CACHE["torch"]
     _set_nsfw_state(loading=True, error="", stage="loading")
     try:
-        import torch
         from transformers import AutoImageProcessor, AutoModelForImageClassification
         d = str(_nsfw_model_dir())
         proc = AutoImageProcessor.from_pretrained(d, local_files_only=True, use_fast=False)
         model = AutoModelForImageClassification.from_pretrained(d, local_files_only=True)
-        dev = "cuda" if torch.cuda.is_available() else "cpu"
+        dev = "cpu" if want_cpu else ("cuda" if torch.cuda.is_available() else "cpu")
         try:
             model.to(dev)
         except Exception:
@@ -1226,6 +1802,36 @@ def _get_nsfw_model_sync():
         return proc, model, dev, torch
     finally:
         _set_nsfw_state(loading=False, stage=("ready" if _NSFW_CACHE["model"] is not None else "idle"))
+
+
+def _unload_nsfw_model_sync():
+    had = _NSFW_CACHE["model"] is not None
+    _NSFW_CACHE.update({"proc": None, "model": None, "device": None, "torch": None})
+    if had:
+        gc.collect()
+        try:
+            import torch
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+    _set_nsfw_state(stage="unloaded", done_at=time.time(), loading=False, downloading=False, percent=0.0, error="")
+    return {"unloaded": had}
+
+
+async def unload_nsfw_model_async():
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(_NSFW_EXECUTOR, _unload_nsfw_model_sync)
+
+
+def _comfy_queue_idle():
+    try:
+        q = PromptServer.instance.prompt_queue
+        running = getattr(q, "currently_running", {}) or {}
+        queued = getattr(q, "queue", []) or []
+        return len(running) == 0 and len(queued) == 0
+    except Exception:
+        return True
 
 
 def _detect_nsfw_sync(image_source, only_local=False):
@@ -1283,10 +1889,8 @@ def _row_nsfw_probe_path(row):
     return None
 
 
-def _auto_nsfw_worker(item_id, only_local=True):
-    with _save_lock:
-        data = _read()
-        row = next((r for r in data.get("items", []) if r.get("id") == item_id), None)
+def _auto_nsfw_infer_and_save(item_id, only_local=True):
+    row, _ = find_row_fast(item_id)
     if not row:
         return
     probe = _row_nsfw_probe_path(row)
@@ -1299,18 +1903,74 @@ def _auto_nsfw_worker(item_id, only_local=True):
     if not res:
         return
     with _save_lock:
-        data2 = _read()
-        for r2 in data2.get("items", []):
-            if r2.get("id") == item_id:
-                r2["nsfw"] = bool(res["nsfw"])
-                r2["nsfw_score"] = res["score"]
-                _write(data2)
-                break
+        with _CACHE_LOCK:
+            data2, r2 = _cow_row_locked(item_id, False)
+        if r2 is not None:
+            r2["nsfw"] = bool(res["nsfw"])
+            r2["nsfw_score"] = res["score"]
+            _write(data2)
+
+
+def _auto_nsfw_worker(item_id, only_local=True):
+    if get_settings().get("nsfw_when_idle") and not _comfy_queue_idle():
+        _schedule_auto_nsfw(item_id)
+        return
+    return _auto_nsfw_infer_and_save(item_id, only_local)
+
+
+_AUTO_NSFW_SCHED = {"queue": [], "queued": set(), "started": False, "lock": threading.Lock()}
+
+
+def _auto_nsfw_scheduler_loop():
+    while True:
+        time.sleep(2.0)
+        try:
+            st = get_settings()
+            to_submit = []
+            with _AUTO_NSFW_SCHED["lock"]:
+                q = _AUTO_NSFW_SCHED["queue"]
+                if not st.get("auto_nsfw_detect"):
+                    q.clear()
+                    _AUTO_NSFW_SCHED["queued"].clear()
+                    continue
+                if st.get("nsfw_when_idle") and not _comfy_queue_idle():
+                    continue
+                now = time.time()
+                limit = 16 if not st.get("nsfw_when_idle") else 8
+                keep_q = []
+                for iid, ts in q:
+                    if len(to_submit) >= limit:
+                        keep_q.append((iid, ts))
+                        continue
+                    _AUTO_NSFW_SCHED["queued"].discard(iid)
+                    if not st.get("nsfw_when_idle") or now - ts <= 900:
+                        to_submit.append(iid)
+                q[:] = keep_q
+            for iid in to_submit:
+                try:
+                    _NSFW_EXECUTOR.submit(_auto_nsfw_infer_and_save, iid, True)
+                except Exception:
+                    pass
+        except Exception:
+            pass
 
 
 def _schedule_auto_nsfw(item_id):
+    item_id = str(item_id or "")
+    if not item_id:
+        return
     try:
-        _NSFW_EXECUTOR.submit(_auto_nsfw_worker, item_id, True)
+        if not get_settings().get("nsfw_when_idle"):
+            _NSFW_EXECUTOR.submit(_auto_nsfw_infer_and_save, item_id, True)
+            return
+        with _AUTO_NSFW_SCHED["lock"]:
+            if item_id in _AUTO_NSFW_SCHED["queued"] or len(_AUTO_NSFW_SCHED["queue"]) >= 500:
+                return
+            _AUTO_NSFW_SCHED["queue"].append((item_id, time.time()))
+            _AUTO_NSFW_SCHED["queued"].add(item_id)
+            if not _AUTO_NSFW_SCHED["started"]:
+                _AUTO_NSFW_SCHED["started"] = True
+                threading.Thread(target=_auto_nsfw_scheduler_loop, daemon=True, name="luori_nsfw_idle_sched").start()
     except Exception:
         pass
 
@@ -1986,66 +2646,104 @@ def add_upload(data_bytes, prompt, filename="", source="手动", badge="", negat
 
 
 def toggle_star(item_id, star):
+    item_id = str(item_id or "")
     with _save_lock:
-        data = _read()
-        for row in data.get("items", []):
-            if row.get("id") == item_id:
-                row["star"] = bool(star)
-                _write(data)
-                return _public(row)
+        with _CACHE_LOCK:
+            data, row = _cow_row_locked(item_id, False)
+        if row is not None:
+            row["star"] = bool(star)
+            _write(data)
+            return _public(row)
+        with _CACHE_LOCK:
+            tdata, trow = _cow_row_locked(item_id, True)
+        if trow is not None:
+            trow["star"] = bool(star)
+            _write_trash(tdata)
+            return _public(trow)
     raise KeyError(item_id)
 
 
-def remove_item(item_id, purge=False):
+def remove_items(item_ids, mode="keep", respect_trash_setting=True):
+    ids = []
+    seen = set()
+    for x in item_ids or []:
+        s = str(x or "")
+        if s and s not in seen:
+            seen.add(s)
+            ids.append(s)
+    purge = mode == "purge"
     with _save_lock:
+        st = get_settings()
+        use_trash = bool(st["use_trash"]) if (respect_trash_setting and not purge) else False
         data = _read()
-        items = data.get("items", [])
-        keep = []
-        found = None
-        for row in items:
-            if row.get("id") == item_id and found is None:
-                found = row
-                continue
-            keep.append(row)
-        if found is None:
-            raise KeyError(item_id)
-        if not purge:
-            tdata = _read_trash()
-            titems = tdata.get("items", [])
-            titems.insert(0, found)
-            tdata["items"] = titems
-            data["items"] = keep
-            _write(data)
-            _write_trash(tdata)
-            return {"removed": item_id, "purged": False, "trashed": True}
-        purged = False
-        if purge:
-            target = _locate(found)
-            if target and _same(target, folder_paths.get_output_directory()):
-                try:
-                    target.unlink()
-                    purged = True
-                except OSError:
-                    purged = False
-        thumb = found.get("thumb")
-        if thumb:
-            try:
-                (THUMBS / thumb).unlink()
-            except OSError:
-                pass
-        stored = found.get("stored")
-        if stored:
-            try:
-                (UPLOADS / stored).unlink()
-            except OSError:
-                pass
+        tdata = _read_trash()
+        titems_old = list(tdata.get("items", []))
+        want = set(ids)
+        moving = [r for r in data.get("items", []) if r.get("id") in want]
+        keep = [r for r in data.get("items", []) if r.get("id") not in want]
+        if not moving:
+            raise KeyError(ids[0] if ids else "")
+        moved_ids = [r.get("id") for r in moving]
         data["items"] = keep
+        if not purge and use_trash:
+            now_ts = time.time()
+            for row in moving:
+                row["trashed_ts"] = now_ts
+            tdata["items"] = moving[::-1] + titems_old
+            _write_trash(tdata)
+            try:
+                _write(data)
+            except Exception:
+                tdata["items"] = titems_old
+                try:
+                    _write_trash(tdata)
+                except Exception:
+                    pass
+                raise
+            return {"removed": moved_ids[0] if len(moved_ids) == 1 else len(moved_ids), "ids": moved_ids,
+                    "count": len(moved_ids), "purged": False, "trashed": True, "moved": len(moved_ids)}
         _write(data)
-        return {"removed": item_id, "purged": purged}
+        all_other = keep + titems_old
+        unlink_library_files(moving, all_other)
+        out_deleted = 0
+        if purge:
+            keep_out = set()
+            out_root = Path(folder_paths.get_output_directory()).resolve()
+            for r in all_other:
+                for ent in _row_images(r):
+                    if str(ent.get("type") or "output").lower() == "output" and ent.get("filename"):
+                        p = _output_path(ent.get("filename"), ent.get("subfolder"), "output")
+                        if p:
+                            keep_out.add(p.resolve())
+            targets = set()
+            for r in moving:
+                for ent in _row_images(r):
+                    if str(ent.get("type") or "output").lower() == "output" and ent.get("filename"):
+                        p = _output_path(ent.get("filename"), ent.get("subfolder"), "output")
+                        if p:
+                            targets.add(p.resolve())
+            for r in moving:
+                loc = _locate(r)
+                if loc:
+                    targets.add(loc.resolve())
+            for p in targets:
+                try:
+                    if p.is_relative_to(out_root) and p not in keep_out and p.is_file():
+                        p.unlink()
+                        out_deleted += 1
+                except OSError:
+                    pass
+        return {"removed": moved_ids[0] if len(moved_ids) == 1 else len(moved_ids), "ids": moved_ids,
+                "count": len(moved_ids), "purged": bool(purge and out_deleted), "trashed": False,
+                "purged_count": len(moving), "library_deleted": True, "output_deleted": out_deleted}
+
+
+def remove_item(item_id, purge=False):
+    return remove_items([item_id], mode="purge" if purge else "keep", respect_trash_setting=not purge)
 
 
 def export_text(only_star=False):
-    data = _read()
+    data = _read_cached()
     lines = []
     for row in data.get("items", []):
         if only_star and not row.get("star"):
@@ -2057,10 +2755,16 @@ def export_text(only_star=False):
 routes = PromptServer.instance.routes
 
 
+def _data_err_resp(exc):
+    return web.json_response({"error": str(exc)[:240], "code": getattr(exc, "code", "index_broken")}, status=409)
+
+
 @routes.get("/luori/k2/gallery")
 async def gallery_list(request):
     try:
         return web.json_response(list_payload(), headers={"Cache-Control": "no-store"})
+    except GalleryDataError as exc:
+        return _data_err_resp(exc)
     except Exception as exc:
         return web.json_response({"error": str(exc)[:120]}, status=500)
 
@@ -2091,7 +2795,8 @@ async def gallery_add(request):
         if want_auto and not text:
             text = auto_prompt(pid)
     try:
-        row = add_item(
+        row = await asyncio.to_thread(
+            add_item,
             text,
             body.get("seed", ""),
             body.get("source", ""),
@@ -2103,9 +2808,11 @@ async def gallery_add(request):
         )
         if isinstance(row, str):
             return web.json_response({"skipped": row}, status=200)
-        return web.json_response({"item": row, "total": len(_read().get("items", []))}, status=201)
+        return web.json_response({"item": row, "total": len(_read_cached().get("items", []))}, status=201)
     except OverflowError:
         return web.json_response({"error": "full", "limit": get_settings()["limit"]}, status=409)
+    except GalleryDataError as exc:
+        return _data_err_resp(exc)
     except ValueError:
         return web.json_response({"error": "empty_prompt"}, status=400)
 
@@ -2160,14 +2867,16 @@ async def gallery_manual(request):
                     pass
         if payload is None:
             return web.json_response({"error": "image_required"}, status=400)
-        row = add_upload(payload, text, name, badge=badge, negative=negative, extra_params=extra_params, loras=loras, nsfw=nsfw_flag)
-        return web.json_response({"item": row, "total": len(_read().get("items", []))}, status=201)
+        row = await asyncio.to_thread(add_upload, payload, text, name, badge=badge, negative=negative, extra_params=extra_params, loras=loras, nsfw=nsfw_flag)
+        return web.json_response({"item": row, "total": len(_read_cached().get("items", []))}, status=201)
     except OverflowError as exc:
         if str(exc) == "full":
             return web.json_response({"error": "full", "limit": get_settings()["limit"]}, status=409)
         return web.json_response({"error": "too_large"}, status=413)
     except ValueError as exc:
         return web.json_response({"error": str(exc)}, status=400)
+    except GalleryDataError as exc:
+        return _data_err_resp(exc)
     except Exception as exc:
         return web.json_response({"error": str(exc)[:120]}, status=500)
 
@@ -2179,10 +2888,12 @@ async def gallery_star(request):
     except Exception:
         return web.json_response({"error": "bad_request"}, status=400)
     try:
-        row = toggle_star(str(body.get("id", "")), bool(body.get("star")))
+        row = await asyncio.to_thread(toggle_star, str(body.get("id", "")), bool(body.get("star")))
         return web.json_response({"item": row})
     except KeyError:
         return web.json_response({"error": "not_found"}, status=404)
+    except GalleryDataError as exc:
+        return _data_err_resp(exc)
 
 
 @routes.delete("/luori/k2/gallery/{item_id}")
@@ -2192,18 +2903,47 @@ async def gallery_delete(request):
         return web.json_response({"error": "bad_id"}, status=400)
     purge = request.query.get("mode", "keep") == "purge"
     try:
-        return web.json_response(remove_item(item_id, purge))
+        return web.json_response(await asyncio.to_thread(remove_item, item_id, purge))
     except KeyError:
         return web.json_response({"error": "not_found"}, status=404)
+    except GalleryDataError as exc:
+        return _data_err_resp(exc)
+
+
+@routes.post("/luori/k2/gallery/delete_batch")
+async def gallery_delete_batch(request):
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        return web.json_response({"error": "bad_request"}, status=400)
+    ids = [str(x) for x in (body.get("ids") or []) if re.fullmatch(r"[A-Za-z0-9_-]{1,80}", str(x or ""))]
+    if not ids:
+        return web.json_response({"removed": 0, "count": 0, "trashed": False, "purged": False})
+    try:
+        return web.json_response(await asyncio.to_thread(remove_items, ids, mode=str(body.get("mode") or "keep")))
+    except KeyError:
+        return web.json_response({"removed": 0, "count": 0, "trashed": False, "purged": False})
+    except GalleryDataError as exc:
+        return _data_err_resp(exc)
 
 
 @routes.get("/luori/k2/gallery/thumb/{item_id}")
 async def gallery_thumb(request):
     item_id = request.match_info.get("item_id", "")
-    for row in _read().get("items", []):
-        if row.get("id") == item_id and row.get("thumb"):
-            target = (THUMBS / row["thumb"]).resolve()
-            if target.is_relative_to(THUMBS) and target.is_file():
+    try:
+        row, _ = find_row_fast(item_id)
+    except GalleryDataError as exc:
+        return _data_err_resp(exc)
+    if row is not None:
+        tname = row.get("thumb") or ""
+        if not tname:
+            imgs = _row_images(row)
+            tname = (imgs[0].get("thumb") if imgs else "") or ""
+        if tname:
+            target = (THUMBS / str(tname)).resolve()
+            if target.is_relative_to(THUMBS.resolve()) and target.is_file():
                 return web.FileResponse(target, headers={"Cache-Control": "private, max-age=86400"})
     raise web.HTTPNotFound()
 
@@ -2211,11 +2951,14 @@ async def gallery_thumb(request):
 @routes.get("/luori/k2/gallery/image/{item_id}")
 async def gallery_image(request):
     item_id = request.match_info.get("item_id", "")
-    for row in _read().get("items", []):
-        if row.get("id") == item_id:
-            target = _locate(row)
-            if target:
-                return web.FileResponse(target, headers={"Cache-Control": "private, max-age=60"})
+    try:
+        row, _ = find_row_fast(item_id)
+    except GalleryDataError as exc:
+        return _data_err_resp(exc)
+    if row is not None:
+        target = _locate(row)
+        if target:
+            return web.FileResponse(target, headers={"Cache-Control": "private, max-age=60"})
     raise web.HTTPNotFound()
 
 

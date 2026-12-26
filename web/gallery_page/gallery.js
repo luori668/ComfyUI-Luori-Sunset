@@ -20,6 +20,8 @@ const state = {
   unblurIds: new Set(),
   checked: new Set(),
   batchMode: false,
+  simId: null,
+  simTh: 14,
   items: [],
   modelListSig: "",
 };
@@ -105,7 +107,10 @@ async function apiFetch(url, opts) {
   try { data = await res.json(); } catch (e) { data = null; }
   if (!res.ok) {
     const msg = (data && (data.error || data.message)) || ("HTTP " + res.status);
-    throw new Error(msg);
+    const err = new Error(msg);
+    err.code = data && data.code;
+    err.status = res.status;
+    throw err;
   }
   return data;
 }
@@ -292,8 +297,10 @@ function renderCards() {
     const nsfwTag = it.nsfw && !blurred ? `<span class="badge nsfw-mini">NSFW</span>` : "";
     const eyeSvg = `<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7S1 12 1 12z"/><circle cx="12" cy="12" r="3"/></svg>`;
     const eyeBtn = it.nsfw && isGlobalNsfwBlurOn() ? `<button type="button" class="eye-btn" data-unblur="${esc(it.id)}" title="${blurred ? "临时查看清晰缩略图（刷新页面恢复模糊）" : "恢复模糊遮挡"}">${eyeSvg}</button>` : "";
-    return `<div class="card ${active ? "active" : ""} ${chked ? "checked" : ""} ${state.batchMode ? "batch-on" : ""}" data-id="${esc(it.id)}">
+    const cmpOrder = state.compareMode ? cmpIds.indexOf(it.id) : -1;
+    return `<div class="card ${active ? "active" : ""} ${chked ? "checked" : ""} ${state.batchMode ? "batch-on" : ""} ${cmpOrder >= 0 ? "cmp-picked" : ""}" data-id="${esc(it.id)}">
       <div class="thumb-wrap ${modelTag ? "has-mtag" : ""} ${blurred ? "nsfw-blurred" : ""}">
+        ${state.compareMode ? `<span class="cmp-order-badge ${cmpOrder >= 0 ? "on" : ""}">${cmpOrder >= 0 ? "对比 " + (cmpOrder + 1) : "＋对比"}</span>` : ""}
         ${it.thumb_url ? `<img loading="lazy" draggable="false" src="${esc(it.thumb_url)}" alt="">` : `<span style="color:#665b80">无缩略图</span>`}
         <button class="star-btn ${it.star ? "starred" : ""}" data-star="${esc(it.id)}" title="星标">${it.star ? "★" : "☆"}</button>
         ${tagHtml}
@@ -305,33 +312,46 @@ function renderCards() {
       <div class="card-info">
         <div class="card-model">${esc(modelName)}</div>
         <div class="card-snippet">${esc(it.snippet || "（无提示词）")}</div>
-        <div class="card-foot"><span>${esc(sizeTxt)}</span><span>${esc(String(it.created || "").slice(5, 16))}</span></div>
+        <div class="card-foot"><span>${esc(sizeTxt)}${it.sim_dist !== undefined ? " · 差" + it.sim_dist : ""}</span><span>${esc(String(it.created || "").slice(5, 16))}</span></div>
       </div>
     </div>`;
   }).join("");
   updateSelCount();
 }
 
+let listReqSeq = 0;
 async function loadList(silent = false) {
+  const mySeq = ++listReqSeq;
   const params = new URLSearchParams({
     view: state.view, page: String(state.page), size: String(state.size),
     q: state.q, star: state.starOnly ? "1" : "0", dup: state.dupOnly ? "1" : "0",
     nsfw_filter: state.nsfwFilter,
     model: state.model, sort: state.sort,
+    sim_id: state.simId || "", sim_th: String(state.simTh || 14),
   });
   try {
     const d = await apiFetch("/luori/api/list?" + params.toString());
+    if (mySeq !== listReqSeq) return;
     state.page = d.page;
     state.pages = d.pages;
     state.items = d.items;
     renderCounts(d);
     renderModelOptions(d.models || []);
     renderCards();
+    renderSimBanner();
     $("pageInfo").textContent = `第 ${d.page} / ${d.pages} 页`;
     $("btnPrev").disabled = d.page <= 1;
     $("btnNext").disabled = d.page >= d.pages;
+    return d;
   } catch (e) {
-    if (!silent) toast("读取落日图库失败：" + e.message);
+    if (mySeq !== listReqSeq) return null;
+    if (e.code === "index_broken" || e.code === "trash_broken") {
+      toast("数据文件已启用写保护：" + e.message + "（点右上角 ⚙ 设置 → 数据备份可恢复）", 10000);
+      if (!$("modalSettings").classList.contains("hidden")) refreshBackupPanel();
+    } else if (!silent) {
+      toast("读取落日图库失败：" + e.message);
+    }
+    return null;
   }
 }
 
@@ -381,13 +401,16 @@ $("btnExitBatch").addEventListener("click", () => setBatchMode(false));
 function switchView(view) {
   state.view = view;
   state.page = 1;
+  state.simId = null;
   setBatchMode(false);
+  renderSimBanner();
   for (const b of document.querySelectorAll(".navtab")) b.classList.toggle("active", b.dataset.view === view);
   $("batchMain").classList.toggle("hidden", view !== "main");
   $("batchStaged").classList.toggle("hidden", view !== "staged");
   $("batchTrash").classList.toggle("hidden", view !== "trash");
   $("idleStaged").classList.toggle("hidden", view !== "staged");
   $("idleTrash").classList.toggle("hidden", view !== "trash");
+  $("btnSimClean").classList.toggle("hidden", view === "trash");
   updateBatchButtons();
   loadList();
 }
@@ -435,6 +458,25 @@ $("grid").addEventListener("click", async (e) => {
   }
   const card = e.target.closest(".card");
   if (card) {
+    if (state.compareMode) {
+      if (e.target.closest("button,input,a")) return;
+      const bid = card.dataset.id;
+      const now = Date.now();
+      const isDbl = cmpClickTrack.id === bid && now - cmpClickTrack.at < 350;
+      if (isDbl) {
+        if (cmpClickTrack.prevInPool) addToCompare(bid); else removeFromCompare(bid);
+        cmpClickTrack.id = null;
+        cmpClickTrack.at = 0;
+        e.preventDefault();
+        openLightboxForId(bid, 0);
+        return;
+      }
+      cmpClickTrack.id = bid;
+      cmpClickTrack.at = now;
+      cmpClickTrack.prevInPool = cmpIds.includes(bid);
+      toggleCompare(bid);
+      return;
+    }
     if (state.batchMode) {
       const bid = card.dataset.id;
       const now = Date.now();
@@ -647,6 +689,7 @@ function applyDetailModeUI() {
   }
   $("dPrompt").readOnly = !on;
   $("dNeg").readOnly = !on;
+  $("kbdHint").classList.toggle("hidden", on);
   if (!on) updateBadgeViewText();
 }
 
@@ -905,12 +948,11 @@ function downloadText(name, content) {
   setTimeout(() => URL.revokeObjectURL(url), 3000);
 }
 
-$("btnLoadWf").addEventListener("click", async () => {
-  const d = state.detail;
-  if (!d) return;
+async function restoreWorkflowFor(id, idx = 0) {
+  if (!id) return;
   toast("正在读取图内工作流…", 1500);
   try {
-    const res = await apiFetch(`/luori/api/workflow?id=${encodeURIComponent(d.id)}&idx=${state.curImgIdx}`);
+    const res = await apiFetch(`/luori/api/workflow?id=${encodeURIComponent(id)}&idx=${idx}`);
     const wf = res && res.workflow;
     const valid = wf && typeof wf === "object" && !Array.isArray(wf) && (Array.isArray(wf.nodes) || typeof wf.nodes === "object" || wf.version || wf.links);
     if (!valid) {
@@ -921,12 +963,16 @@ $("btnLoadWf").addEventListener("click", async () => {
     if (ok) {
       toast("已把图内工作流恢复到 ComfyUI 画布，切回画布标签页即可看到", 4500);
     } else {
-      downloadText(`luori_workflow_${d.id}.json`, JSON.stringify(wf, null, 2));
+      downloadText(`luori_workflow_${id}.json`, JSON.stringify(wf, null, 2));
       toast("图内已读出工作流，但未连上画布标签页，已下载 JSON（直接拖进画布即可恢复）", 6000);
     }
   } catch (e) {
     toast("读取工作流失败：" + e.message);
   }
+}
+
+$("btnLoadWf").addEventListener("click", () => {
+  if (state.detail) restoreWorkflowFor(state.detail.id, state.curImgIdx);
 });
 
 $("btnToNode").addEventListener("click", async () => {
@@ -1150,14 +1196,19 @@ $("btnSettings").addEventListener("click", () => {
   $("sAutoCollect").checked = !!st.auto_collect;
   $("sMode").value = st.mode || "auto";
   $("sLimit").value = st.limit == null ? 10000 : st.limit;
-  $("sCopyOrig").checked = st.copy_original !== false;
+  $("sStoreMode").value = st.store_mode || (st.copy_original === false ? "webp" : "lossless");
   $("sIncludePreview").checked = !!st.include_preview;
   $("sUseTrash").checked = st.use_trash !== false;
   $("sDeleteOutput").checked = !!st.delete_output;
+  $("sTrashAutoDays").value = st.trash_auto_days == null ? 0 : st.trash_auto_days;
   $("sManualBadge").value = st.manual_default_badge || "";
   $("sAutoNsfwDetect").checked = !!st.auto_nsfw_detect;
+  $("sNsfwUseCpu").checked = !!st.nsfw_use_cpu;
+  $("sNsfwWhenIdle").checked = !!st.nsfw_when_idle;
   $("sNsfwThreshold").value = st.nsfw_score_threshold == null ? 0.9 : st.nsfw_score_threshold;
   $("modalSettings").classList.remove("hidden");
+  refreshBackupPanel();
+  refreshStorageInfo();
   pollNsfwModelStatus();
 });
 
@@ -1166,12 +1217,15 @@ $("btnSaveSettings").addEventListener("click", async () => {
     auto_collect: $("sAutoCollect").checked,
     mode: $("sMode").value,
     limit: Math.max(0, parseInt($("sLimit").value || "0", 10) || 0),
-    copy_original: $("sCopyOrig").checked,
+    store_mode: $("sStoreMode").value,
     include_preview: $("sIncludePreview").checked,
     use_trash: $("sUseTrash").checked,
     delete_output: $("sDeleteOutput").checked,
+    trash_auto_days: Math.min(3650, Math.max(0, parseInt($("sTrashAutoDays").value || "0", 10) || 0)),
     manual_default_badge: $("sManualBadge").value.trim(),
     auto_nsfw_detect: $("sAutoNsfwDetect").checked,
+    nsfw_use_cpu: $("sNsfwUseCpu").checked,
+    nsfw_when_idle: $("sNsfwWhenIdle").checked,
     nsfw_score_threshold: Math.min(0.99, Math.max(0.5, parseFloat($("sNsfwThreshold").value) || 0.9)),
   };
   try {
@@ -1741,13 +1795,17 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     if (!$("cardCtxMenu").classList.contains("hidden")) { hideCardCtxMenu(); return; }
     if (!$("lightbox").classList.contains("hidden")) { closeLightbox(); return; }
+    if (!$("modalCompare").classList.contains("hidden")) { closeCompareModal(); return; }
+    if (!$("modalSimClean").classList.contains("hidden")) { $("modalSimClean").classList.add("hidden"); return; }
     $("modalSettings").classList.add("hidden");
     if (!$("modalManual").classList.contains("hidden")) closeManualModal();
     if (state.editMode) setEditMode(false);
     if (state.batchMode) setBatchMode(false);
+    if (state.compareMode) setCompareMode(false);
   } else if (!$("lightbox").classList.contains("hidden")) {
-    if (e.key === "ArrowLeft") { e.preventDefault(); stepLightbox(-1); }
-    else if (e.key === "ArrowRight") { e.preventDefault(); stepLightbox(1); }
+    handleLightboxHotkeys(e);
+  } else {
+    handleDetailHotkeys(e);
   }
 });
 
@@ -1795,6 +1853,8 @@ function showCardCtxMenu(id, x, y) {
       ["open_folder", "打开所在文件夹", ""],
       ["view_orig", "查看原图", "primary"],
       ["open_tab", "新窗口看原图", ""],
+      ["compare", cmpIds.includes(id) ? "✓ 移出多图对比托盘" : "⇄ 加入多图对比（最多4张）", ""],
+      ["find_similar", "🔎 找相似图（按画面内容）", ""],
       ["sep", "", ""],
       ["toggle_nsfw", it.nsfw ? "取消 NSFW 标记" : "标记 NSFW", ""],
       ["ai_nsfw", "AI 识别 NSFW", ""],
@@ -1889,6 +1949,14 @@ async function runCardCtxAction(id, act) {
   }
   if (act === "view_orig") {
     await openLightboxForId(id, 0);
+    return;
+  }
+  if (act === "compare") {
+    toggleCompare(id);
+    return;
+  }
+  if (act === "find_similar") {
+    await startSimilarFor(id);
     return;
   }
   if (act === "open_tab") {
@@ -1990,15 +2058,148 @@ function closeLightbox() {
   $("lbImg").removeAttribute("src");
 }
 
-function stepLightbox(step) {
-  const d = lbState.detail;
-  if (!d || !d.images || d.images.length < 2) return;
-  lbState.pos = (lbState.pos + step + d.images.length) % d.images.length;
+function resetLbTransform() {
   lbState.orig = false;
   lbState.curW = 0;
   lbState.panX = 0;
   lbState.panY = 0;
+}
+
+function stepLightboxImage(step) {
+  const d = lbState.detail;
+  if (!d || !d.images || d.images.length < 2) return;
+  lbState.pos = (lbState.pos + step + d.images.length) % d.images.length;
+  resetLbTransform();
   renderLightbox();
+}
+
+let lbNavBusy = false;
+
+async function stepLightboxCard(step) {
+  const d = lbState.detail;
+  if (!d || lbNavBusy) return;
+  lbNavBusy = true;
+  try {
+    const hadDetailPane = !!(state.detail && !$("detailBody").classList.contains("hidden"));
+    let idx = state.items.findIndex((x) => x.id === d.id);
+    if (idx === -1) idx = step > 0 ? -1 : 0;
+    let nextIdx = idx + step;
+    if (nextIdx >= state.items.length) {
+      if (state.page < state.pages) {
+        state.page += 1;
+        await loadList(true);
+        nextIdx = 0;
+      } else { toast("已经是最后一张卡片了", 1500); return; }
+    } else if (nextIdx < 0) {
+      if (state.page > 1) {
+        state.page -= 1;
+        await loadList(true);
+        nextIdx = state.items.length - 1;
+      } else { toast("已经是第一张卡片了", 1500); return; }
+    }
+    const target = state.items[Math.max(0, Math.min(nextIdx, state.items.length - 1))];
+    if (!target) return;
+    const nd = await apiFetch("/luori/api/detail?id=" + encodeURIComponent(target.id));
+    openLightboxForDetail(nd, 0);
+    if (hadDetailPane && (!state.detail || state.detail.id !== target.id)) openDetail(target.id).catch(() => {});
+  } catch (e) {
+    toast("切换大图失败：" + e.message);
+  } finally {
+    lbNavBusy = false;
+  }
+}
+
+async function lbTrashCurrent() {
+  if (!lbState.detail || lbNavBusy) return;
+  if (state.view === "trash") { toast("回收站视图下已禁用 Del 快捷键，避免误操作", 2200); return; }
+  const useTrash = !state.settings || state.settings.use_trash !== false;
+  if (!useTrash) { toast("回收站已关闭：为防止不可恢复，已禁用键盘快捷删除（请用右键菜单手动确认）", 3400); return; }
+  lbNavBusy = true;
+  const cur = lbState.detail;
+  const hadDetailPane = !!(state.detail && !$("detailBody").classList.contains("hidden"));
+  const idx = state.items.findIndex((x) => x.id === cur.id);
+  try {
+    const r = await postJSON("/luori/api/trash", { ids: [cur.id] });
+    if (r.trashed) {
+      reviewUndoStack.push([cur.id]);
+      if (reviewUndoStack.length > 20) reviewUndoStack.shift();
+    }
+    if (state.detail && state.detail.id === cur.id) closeDetailAfterPurge();
+    await loadList(true);
+    let target = null;
+    if (state.items.length) {
+      target = state.items[Math.min(Math.max(0, idx), state.items.length - 1)];
+    } else if (state.page > 1) {
+      state.page -= 1;
+      await loadList(true);
+      target = state.items[state.items.length - 1] || null;
+    }
+    if (target) {
+      const nd = await apiFetch("/luori/api/detail?id=" + encodeURIComponent(target.id));
+      openLightboxForDetail(nd, 0);
+      if (hadDetailPane) openDetail(target.id).catch(() => {});
+    } else {
+      closeLightbox();
+      closeDetailAfterPurge();
+    }
+    toast(r.trashed ? "已移入回收站并跳下一张 · Ctrl+Z 或 U 撤销恢复" : "已直接删除（未进回收站）", 2400);
+  } catch (e) {
+    toast("大图快捷删除失败：" + e.message);
+  } finally {
+    lbNavBusy = false;
+  }
+}
+
+async function lbToggleStar() {
+  const d = lbState.detail;
+  if (!d) return;
+  const next = !d.star;
+  await postJSON("/luori/api/star", { id: d.id, star: next });
+  if (!lbState.detail || lbState.detail.id !== d.id) return;
+  lbState.detail.star = next;
+  const row = state.items.find((x) => x.id === d.id);
+  if (row) row.star = next;
+  if (state.detail && state.detail.id === d.id) {
+    state.detail.star = next;
+    $("btnStar").textContent = next ? "★ 已加星标（点击取消）" : "☆ 加星标";
+  }
+  renderCards();
+  if (state.starOnly) loadList(true);
+  toast(next ? "大图快捷键 S：已加星标" : "大图快捷键 S：已取消星标", 1300);
+}
+
+function canHandleLightboxHotkeys() {
+  if ($("lightbox").classList.contains("hidden") || !lbState.detail) return false;
+  const ae = document.activeElement;
+  if (ae && (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA" || ae.tagName === "SELECT" || ae.isContentEditable)) return false;
+  if (document.querySelectorAll(".modal-mask:not(.hidden)").length > 0) return false;
+  if (!$("cardCtxMenu").classList.contains("hidden")) return false;
+  return true;
+}
+
+function handleLightboxHotkeys(e) {
+  if (e.altKey || e.ctrlKey || e.metaKey) {
+    const canUndo = (e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && (e.key === "z" || e.key === "Z");
+    if (canUndo && canHandleLightboxHotkeys()) { e.preventDefault(); undoReviewTrash(); }
+    return;
+  }
+  if (!canHandleLightboxHotkeys()) return;
+  if (e.key === "ArrowLeft") { e.preventDefault(); stepLightboxCard(-1); return; }
+  if (e.key === "ArrowRight") { e.preventDefault(); stepLightboxCard(1); return; }
+  if (e.key === "ArrowUp") { e.preventDefault(); stepLightboxImage(-1); return; }
+  if (e.key === "ArrowDown") { e.preventDefault(); stepLightboxImage(1); return; }
+  if (e.repeat) return;
+  const k = e.key;
+  if (k === "s" || k === "S") {
+    e.preventDefault();
+    lbToggleStar().catch((err) => toast("星标失败：" + err.message));
+  } else if (k === "Delete") {
+    e.preventDefault();
+    lbTrashCurrent();
+  } else if (k === "u" || k === "U") {
+    e.preventDefault();
+    undoReviewTrash();
+  }
 }
 
 function renderLightbox() {
@@ -2011,19 +2212,35 @@ function renderLightbox() {
   imgEl.src = im.url;
   $("lbNewTab").href = im.url;
   $("lbTitle").textContent = `查看原图 · #${String(d.id).slice(-10)} · ${im.filename || "图片"}`;
-  $("lbFoot").textContent = `${im.w && im.h ? im.w + " × " + im.h + " · " : ""}${fmtBytes(im.bytes)} · 第 ${lbState.pos + 1} / ${imgs.length} 张 · 滚轮缩放 · 按住左键拖动图片 · 双击切 1:1/适应 · 单击空白或 Esc 关闭` + (isGlobalNsfwBlurOn() && d.nsfw ? " · 已遵循 NSFW 模糊规则" : "");
+  const listIdx = state.items.findIndex((x) => x.id === d.id);
+  const listPosTxt = listIdx >= 0 ? `列表第 ${(state.page - 1) * state.size + listIdx + 1} 张 · ` : "";
+  const stgTxt = imgs.length > 1 ? `阶段 ${lbState.pos + 1}/${imgs.length}（↑/↓切阶段）· ` : "";
+  $("lbFoot").textContent = `${im.w && im.h ? im.w + " × " + im.h + " · " : ""}${fmtBytes(im.bytes)} · ${listPosTxt}${stgTxt}←/→ 切上下张卡片 · Del 回收站 · S 星标 · Ctrl+Z 撤销 · 滚轮缩放 · 左键拖图 · 双击1:1/适应 · Esc 关闭` + (isGlobalNsfwBlurOn() && d.nsfw ? " · 已遵循 NSFW 模糊规则" : "");
   const multi = imgs.length > 1;
-  $("lbPrev").classList.toggle("hidden", !multi);
-  $("lbNext").classList.toggle("hidden", !multi);
+  const canNavCard = state.items.length > 1 || state.pages > 1;
+  $("lbPrev").classList.toggle("hidden", !canNavCard);
+  $("lbNext").classList.toggle("hidden", !canNavCard);
+  const stWrap = $("lbStages");
+  if (stWrap) {
+    stWrap.classList.toggle("hidden", !multi);
+    if (multi) stWrap.innerHTML = imgs.map((im2, pi) => `<button type="button" class="lb-stage-pill ${pi === lbState.pos ? "active" : ""}" data-lb-pos="${pi}">${esc(im2.tab || ("阶段" + (pi + 1)))}</button>`).join("");
+  }
   const blurred = !!(d.nsfw && isGlobalNsfwBlurOn() && !lbState.unblur && !state.unblurIds.has(d.id));
   imgEl.classList.toggle("lb-blurred", blurred);
   $("lbBlurTip").classList.toggle("hidden", !blurred);
   applyLbView();
 }
 
+$("lbStages").addEventListener("click", (e) => {
+  const b = e.target.closest("[data-lb-pos]");
+  if (!b) return;
+  lbState.pos = Math.max(0, Math.min(Number(b.dataset.lbPos) || 0, (lbState.detail && lbState.detail.images.length || 1) - 1));
+  resetLbTransform();
+  renderLightbox();
+});
 $("lbCloseBtn").addEventListener("click", closeLightbox);
-$("lbPrev").addEventListener("click", () => stepLightbox(-1));
-$("lbNext").addEventListener("click", () => stepLightbox(1));
+$("lbPrev").addEventListener("click", () => stepLightboxCard(-1));
+$("lbNext").addEventListener("click", () => stepLightboxCard(1));
 $("lbFitBtn").addEventListener("click", resetLbView);
 $("lbOrigBtn").addEventListener("click", () => {
   const d = lbState.detail;
@@ -2135,8 +2352,10 @@ function renderNsfwModelStatus(info) {
   if (stText) {
     if (info.downloading) stText.textContent = `AI 识别模型：正在下载 ${fmtNsfwPct(info.percent)}（来源 ${info.source || "…"}）`;
     else if (info.loading) stText.textContent = "AI 识别模型：文件已就绪，正在加载到内存/显存…";
-    else if (info.installed) stText.textContent = "AI 识别模型：本地已就绪（可直接识别）";
-    else stText.textContent = "AI 识别模型：未下载（首次点 AI 识别会自动下载约 328MB）";
+    else if (info.installed) {
+      const devTxt = info.loaded ? `已加载到${info.device === "cpu" ? "CPU 内存" : "显卡显存"}` : "当前未加载（省显存中）";
+      stText.textContent = `AI 识别模型：本地已就绪 · ${devTxt}${info.use_cpu ? " · 已指定 CPU" : ""}`;
+    } else stText.textContent = "AI 识别模型：未下载（首次点 AI 识别会自动下载约 328MB）";
   }
   const readyTag = $("nsfwModelReadyTag");
   if (readyTag) readyTag.classList.toggle("hidden", !info.installed);
@@ -2183,6 +2402,16 @@ function renderNsfwModelStatus(info) {
     $("nsfwDlSub").textContent = info.error + "（也可手动把模型放进 models/nsfw_detector/vit-base-nsfw-detector）";
     return;
   }
+  if (info.stage === "unloaded" && !info.loaded && !info.loading && Date.now() - (info.done_at || 0) * 1000 < 6000) {
+    nsfwMon.lastActive = 0;
+    panel.classList.add("done");
+    panel.classList.remove("hidden");
+    $("nsfwDlTitle").textContent = "模型卸载成功";
+    $("nsfwDlPct").textContent = "已释放";
+    bar.style.width = "100%";
+    $("nsfwDlSub").textContent = info.unloaded === false ? "当前本就没有加载模型，显存保持释放状态（下次识别会自动加载）。" : "识别模型已从显存/内存卸载，显存已释放（下次识别时会自动重新加载）。";
+    return;
+  }
   if (nsfwMon.lastActive && Date.now() - nsfwMon.lastActive < 3500 && (info.installed || nsfwMon.lastInfo && nsfwMon.lastInfo.stage === "ready")) {
     panel.classList.add("done");
     panel.classList.remove("hidden");
@@ -2224,6 +2453,86 @@ function kickNsfwMonitor() {
   nsfwMon.timer = setTimeout(pollNsfwModelStatus, 120);
 }
 
+let nsfwUnloading = false;
+
+async function unloadNsfwModelNow() {
+  if (nsfwUnloading) return;
+  nsfwUnloading = true;
+  const btns = [$("btnUnloadNsfwModel"), $("btnUnloadNsfwTop")].filter(Boolean);
+  for (const b of btns) b.disabled = true;
+  try {
+    const r = await postJSON("/luori/api/nsfw_model_unload", {});
+    nsfwMon.lastActive = 0;
+    nsfwMon.lastInfo = r;
+    renderNsfwModelStatus(r);
+    toast(r.unloaded ? "模型卸载成功：已释放显存（下次识别自动重载）" : "模型卸载成功：当前本就处于未加载状态", 3000);
+  } catch (e) {
+    toast("卸载识别模型失败：" + e.message, 4000);
+  } finally {
+    for (const b of btns) b.disabled = false;
+    nsfwUnloading = false;
+    clearTimeout(nsfwMon.timer);
+    nsfwMon.timer = setTimeout(pollNsfwModelStatus, 1500);
+  }
+}
+
+$("btnUnloadNsfwModel").addEventListener("click", unloadNsfwModelNow);
+if ($("btnUnloadNsfwTop")) $("btnUnloadNsfwTop").addEventListener("click", unloadNsfwModelNow);
+
+async function refreshStorageInfo() {
+  const elBox = $("storageInfoText");
+  if (!elBox) return null;
+  try {
+    const info = await apiFetch("/luori/api/storage_info");
+    const trashTotal = info.trash_files_bytes + (info.trash_bin_bytes || 0);
+    elBox.textContent = `uploads/ 存档 ${fmtBytes(info.uploads_bytes)} · 缩略图 ${fmtBytes(info.thumbs_bytes)} · 回收站占用约 ${fmtBytes(trashTotal)}（${info.trash_count} 条） · 无引用残留 ${info.orphan_count} 个（${fmtBytes(info.orphan_bytes)}）`;
+    return info;
+  } catch (e) {
+    elBox.textContent = "磁盘占用读取失败：" + e.message;
+    return null;
+  }
+}
+
+$("btnCleanOrphans").addEventListener("click", async () => {
+  try {
+    const info = await refreshStorageInfo();
+    if (!info) return;
+    if (!info.orphan_count) { toast("当前 uploads/ 没有无引用残留文件", 2200); return; }
+    if (!confirm(`确定清理 uploads/ 中不被任何主库或回收站卡片引用的 ${info.orphan_count} 个残留文件（共 ${fmtBytes(info.orphan_bytes)}）吗？`)) return;
+    const r = await postJSON("/luori/api/storage/clean_orphans", {});
+    toast(`已清理残留文件 ${r.deleted} 个，释放 ${fmtBytes(r.bytes_freed)}`, 3000);
+    refreshStorageInfo();
+    loadList(true);
+  } catch (e) { toast("清理残留失败：" + e.message); }
+});
+
+$("btnCleanExpiredTrash").addEventListener("click", async () => {
+  const days = Math.max(0, parseInt($("sTrashAutoDays").value || "0", 10) || 0);
+  if (!days) { toast("天数为 0 表示关闭自动清理；请先填大于 0 的天数再点清理", 3000); return; }
+  if (!confirm(`确定把回收站里入站超过 ${days} 天的条目彻底移出回收站并删除库内副本（含隔离区副本）吗？不可恢复。`)) return;
+  try {
+    const r = await postJSON("/luori/api/trash/auto_clean", { days });
+    toast(r.purged ? `已清理 ${r.purged} 条超期回收站条目` : `没有超过 ${days} 天的回收站条目`, 3000);
+    refreshStorageInfo();
+    loadList(true);
+  } catch (e) { toast("超期清理失败：" + e.message); }
+});
+
+$("btnEmptyTrashFromSettings").addEventListener("click", async () => {
+  if (!confirm("确定清空整个回收站吗？会永久删除库内副本和已隔离的 output 原图，且不可撤销。")) return;
+  try {
+    const r = await postJSON("/luori/api/trash/empty", { all: true });
+    toast(`回收站已清空（彻底删除 ${r.purged} 条）`, 2600);
+    refreshStorageInfo();
+    loadList(true);
+  } catch (e) { toast("清空回收站失败：" + e.message); }
+});
+
+$("btnOpenUploadsDir").addEventListener("click", async () => {
+  try { await postJSON("/luori/api/open_dir", { target: "uploads" }); }
+  catch (e) { toast("打开目录失败：" + e.message); }
+});
+
 $("btnPrepareNsfwModel").addEventListener("click", async () => {
   const btn = $("btnPrepareNsfwModel");
   if (btn.disabled) return;
@@ -2244,6 +2553,1064 @@ $("btnPrepareNsfwModel").addEventListener("click", async () => {
     kickNsfwMonitor();
   }
 });
+
+async function refreshBackupPanel() {
+  const sumEl = $("backupSummaryText");
+  const listEl = $("selBackupList");
+  const warnEl = $("backupBrokenWarn");
+  const tWarn = $("trashBrokenWarn");
+  if (!sumEl || !listEl) return;
+  try {
+    const info = await apiFetch("/luori/api/backups");
+    warnEl.classList.toggle("hidden", !info.broken);
+    if (tWarn) {
+      tWarn.classList.toggle("hidden", !info.trash_broken);
+      if (info.trash_broken) tWarn.textContent = "⚠ " + (info.trash_broken_msg || "trash.json 已损坏，回收站写入已被锁定保护") + "（坏文件已另存 trash.corrupt-* 副本，手动修复 trash.json 后自动恢复）";
+    }
+    sumEl.textContent = `已有 ${info.count} / ${info.max_backups} 份备份 · 总占用 ${fmtBytes(info.total_bytes)}（存于图库目录 backups/）`;
+    const prev = listEl.value;
+    if (!info.items.length) {
+      listEl.innerHTML = '<option value="">暂无历史备份</option>';
+    } else {
+      listEl.innerHTML = info.items.map((it) =>
+        `<option value="${esc(it.name)}">${esc(it.created || it.name)} · ${it.manual ? "手动" : "自动"} · ${fmtBytes(it.size)}</option>`
+      ).join("");
+      if (prev && info.items.some((x) => x.name === prev)) listEl.value = prev;
+    }
+    return info;
+  } catch (e) {
+    sumEl.textContent = "读取备份信息失败：" + e.message;
+    return null;
+  }
+}
+
+$("btnManualBackup").addEventListener("click", async () => {
+  const btn = $("btnManualBackup");
+  btn.disabled = true;
+  try {
+    const r = await postJSON("/luori/api/backups/create", {});
+    toast(r.message || "备份完成", 3600);
+    await refreshBackupPanel();
+  } catch (e) {
+    toast("手动备份失败：" + e.message, 5000);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$("btnOpenBackupDir").addEventListener("click", async () => {
+  try {
+    await postJSON("/luori/api/open_dir", { target: "backups" });
+  } catch (e) { toast("打开备份目录失败：" + e.message); }
+});
+
+$("btnRestoreBackup").addEventListener("click", async () => {
+  const name = $("selBackupList").value;
+  if (!name) { toast("请先选择要恢复的历史备份"); return; }
+  const label = $("selBackupList").selectedOptions[0] ? $("selBackupList").selectedOptions[0].textContent : name;
+  if (!confirm(`确定用所选备份恢复 gallery.json 吗？\n\n所选备份：${label}\n\n1. 恢复前会自动把当前状态再备份一份，损坏文件也会另存保留。\n2. 只回退文字数据索引（卡片、提示词、参数、星标等），不会删除 uploads 里的图片文件。\n3. 备份之后才新增的卡片记录可能不在旧备份里。`)) return;
+  const btn = $("btnRestoreBackup");
+  btn.disabled = true;
+  try {
+    const r = await postJSON("/luori/api/backups/restore", { name });
+    closeDetailAfterPurge();
+    closeManualModalIfOpen();
+    $("modalSettings").classList.add("hidden");
+    await loadList(true);
+    toast(`已从备份恢复（共 ${r.items} 条记录），当前状态已另存备份`, 6000);
+  } catch (e) {
+    toast("恢复备份失败：" + e.message, 6000);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+function closeManualModalIfOpen() {
+  if ($("modalManual") && !$("modalManual").classList.contains("hidden")) closeManualModal();
+}
+
+function renderSimBanner() {
+  const b = $("simBanner");
+  if (!b) return;
+  b.classList.toggle("hidden", !state.simId);
+  if (state.simId) {
+    $("simRefText").textContent = "#" + String(state.simId).slice(-10);
+    $("selSimTh").value = String(state.simTh);
+  }
+  if ($("btnSimClean")) $("btnSimClean").classList.toggle("hidden", state.view === "trash");
+}
+
+async function startSimilarFor(id) {
+  if (!id) return;
+  const th = Number($("selSimTh").value) || state.simTh || 14;
+  if (state.view === "trash") switchView("main");
+  state.simId = id;
+  state.simTh = th;
+  state.page = 1;
+  renderSimBanner();
+  const d = await loadList();
+  if (!state.simId) return;
+  const cnt = d ? d.total_filtered : state.items.length;
+  toast(cnt ? `已按画面找到 ${cnt} 张相似图（不含参考图本身，可切换上方「相似范围」调整严格度）` : "没找到高度相似的图，可把上方「相似范围」调宽一点试试", 4200);
+}
+
+$("btnSimFind").addEventListener("click", () => { if (state.detail) startSimilarFor(state.detail.id); });
+$("btnExitSim").addEventListener("click", () => {
+  state.simId = null;
+  state.page = 1;
+  renderSimBanner();
+  loadList();
+});
+$("selSimTh").addEventListener("change", (e) => {
+  state.simTh = Number(e.target.value) || 14;
+  state.page = 1;
+  loadList();
+});
+
+const simCleanState = { groups: [], checked: new Set(), loaded: false };
+
+function updateSimCleanCount() {
+  const n = simCleanState.checked.size;
+  $("simCleanSelCount").textContent = "已选 " + n + " 张（来自 " + simCleanState.groups.length + " 个相似组）";
+  const btn = $("btnSimTrashSel");
+  btn.disabled = n === 0;
+  const useTrash = !state.settings || state.settings.use_trash !== false;
+  btn.textContent = useTrash ? `移入回收站选中项 (${n})` : `直接删除选中项 (${n}，回收站已关)`;
+}
+
+function renderSimCleanGroups() {
+  const wrap = $("simCleanGroups");
+  if (!simCleanState.groups.length) {
+    wrap.innerHTML = '<div style="padding:30px;text-align:center;color:#b5a8cf">当前范围内没有发现成组的高度相似图（或图片太少）。如果你只是想找某张图的相似图，请用卡片右键「找相似图」。</div>';
+    updateSimCleanCount();
+    return;
+  }
+  wrap.innerHTML = simCleanState.groups.map((g, gi) => {
+    const cards = g.items.map((it) => {
+      const checked = simCleanState.checked.has(it.id);
+      const w = it.w || 0, h = it.h || 0;
+      const keepTag = it.id === g.keep ? '<span class="sim-keep-tag">推荐保留</span>' : "";
+      const starTag = it.star ? '<span class="sim-star-tag" title="星标图：不会被自动勾选">★</span>' : "";
+      return `<div class="sim-item ${checked ? "checked" : ""}" data-simcard="${esc(it.id)}" title="点击看大图预览；勾选左上角框选中">
+        <div class="sim-item-thumb">
+          <input type="checkbox" class="sim-item-chk" data-simchk="${esc(it.id)}" ${checked ? "checked" : ""}>
+          ${it.thumb_url ? `<img loading="lazy" draggable="false" src="${esc(it.thumb_url)}" alt="">` : "<span>无缩略图</span>"}
+          ${keepTag}${starTag}
+        </div>
+        <div class="sim-item-info">
+          <div>${w && h ? w + " × " + h : "尺寸未知"} · ${fmtBytes(it.file_bytes || 0)}</div>
+          <div style="color:#9e91bc">#${esc(String(it.id).slice(-8))} · ${esc(it.model_tag || it.source || "")}</div>
+        </div>
+      </div>`;
+    }).join("");
+    return `<div class="sim-group">
+      <div class="sim-group-head">
+        <span>第 ${gi + 1} 组 · ${g.items.length} 张相似</span>
+        <button type="button" class="btn mini" data-simgroup-rec="${gi}">本组恢复推荐勾选</button>
+        <button type="button" class="btn mini" data-simgroup-none="${gi}">本组不选</button>
+      </div>
+      <div class="sim-group-items">${cards}</div>
+    </div>`;
+  }).join("");
+  updateSimCleanCount();
+}
+
+function applySimGroupRec(g) {
+  for (const id of g.default_check) simCleanState.checked.add(id);
+}
+
+let simCleanReqSeq = 0;
+
+async function loadSimCleanGroups() {
+  const mySeq = ++simCleanReqSeq;
+  const th = Number($("selCleanTh").value) || 6;
+  $("simCleanSummary").textContent = "正在计算图像哈希并分组（首次计算稍等几秒）…";
+  $("simCleanGroups").innerHTML = '<div style="padding:30px;text-align:center;color:#b5a8cf">分析中…</div>';
+  $("btnSimTrashSel").disabled = true;
+  try {
+    const r = await apiFetch(`/luori/api/similar_groups?view=${encodeURIComponent(state.view)}&threshold=${th}`);
+    if (mySeq !== simCleanReqSeq || $("modalSimClean").classList.contains("hidden")) return;
+    simCleanState.groups = r.groups || [];
+    simCleanState.checked = new Set();
+    for (const g of simCleanState.groups) for (const id of g.default_check) simCleanState.checked.add(id);
+    simCleanState.loaded = true;
+    $("simCleanSummary").textContent = `已扫描 ${r.scanned} 张非回收站图片，发现 ${r.group_count} 组相似图（分组阈值：画面差值 ≤ ${r.threshold}/64，数字越小越严格）`;
+    renderSimCleanGroups();
+  } catch (e) {
+    if (mySeq !== simCleanReqSeq) return;
+    $("simCleanSummary").textContent = "扫描失败：" + e.message;
+    $("simCleanGroups").innerHTML = "";
+  }
+}
+
+$("btnSimClean").addEventListener("click", () => {
+  $("modalSimClean").classList.remove("hidden");
+  loadSimCleanGroups();
+});
+$("btnSimRegroup").addEventListener("click", loadSimCleanGroups);
+$("selCleanTh").addEventListener("change", loadSimCleanGroups);
+
+$("btnSimRecommend").addEventListener("click", () => {
+  simCleanState.checked.clear();
+  for (const g of simCleanState.groups) applySimGroupRec(g);
+  renderSimCleanGroups();
+});
+$("btnSimUncheckAll").addEventListener("click", () => {
+  simCleanState.checked.clear();
+  renderSimCleanGroups();
+});
+
+$("simCleanGroups").addEventListener("click", (e) => {
+  const chk = e.target.closest("[data-simchk]");
+  if (chk) {
+    e.stopPropagation();
+    const id = chk.dataset.simchk;
+    if (chk.checked) simCleanState.checked.add(id); else simCleanState.checked.delete(id);
+    const card = chk.closest(".sim-item");
+    if (card) card.classList.toggle("checked", chk.checked);
+    updateSimCleanCount();
+    return;
+  }
+  const recBtn = e.target.closest("[data-simgroup-rec]");
+  if (recBtn) {
+    const gi = Number(recBtn.dataset.simgroupRec);
+    const g = simCleanState.groups[gi];
+    if (g) {
+      const gIds = new Set(g.ids);
+      for (const id of [...simCleanState.checked]) if (gIds.has(id)) simCleanState.checked.delete(id);
+      applySimGroupRec(g);
+      renderSimCleanGroups();
+    }
+    return;
+  }
+  const noneBtn = e.target.closest("[data-simgroup-none]");
+  if (noneBtn) {
+    const gi = Number(noneBtn.dataset.simgroupNone);
+    const g = simCleanState.groups[gi];
+    if (g) for (const id of g.ids) simCleanState.checked.delete(id);
+    renderSimCleanGroups();
+    return;
+  }
+  const card = e.target.closest("[data-simcard]");
+  if (card) openLightboxForId(card.dataset.simcard, 0);
+});
+
+$("btnSimTrashSel").addEventListener("click", async () => {
+  const ids = [...simCleanState.checked];
+  if (!ids.length) return;
+  const useTrash = !state.settings || state.settings.use_trash !== false;
+  const msg = useTrash
+    ? `确定把选中的 ${ids.length} 张相似图移入回收站吗？\n（之后可在回收站恢复，也可在详情面板按 Ctrl+Z 撤销本次批量操作）`
+    : `【警告】回收站已关闭！确定直接删除选中的 ${ids.length} 张图的库内副本吗？（不进回收站，无法直接恢复卡片）`;
+  if (!confirm(msg)) return;
+  const btn = $("btnSimTrashSel");
+  btn.disabled = true;
+  try {
+    const r = await postJSON("/luori/api/trash", { ids });
+    if (r.trashed && ids.length) {
+      reviewUndoStack.push(ids.slice());
+      if (reviewUndoStack.length > 20) reviewUndoStack.shift();
+    }
+    closeDetailSilentIfMatch(ids.find((x) => state.detail && state.detail.id === x) || "");
+    $("modalSimClean").classList.add("hidden");
+    await loadList(true);
+    toast(useTrash ? `已将 ${r.moved} 张相似图移入回收站（按 Ctrl+Z 可撤销）` : `已删除 ${r.purged} 项`, 4600);
+  } catch (e) {
+    toast("批量移入回收站失败：" + e.message);
+    updateSimCleanCount();
+  }
+});
+
+const cmpIds = [];
+const cmpCache = new Map();
+const cmpCurIdx = {};
+const cmpPaneView = {
+  A: { orig: false, curW: 0, panX: 0, panY: 0 },
+  B: { orig: false, curW: 0, panX: 0, panY: 0 },
+};
+let cmpSlotA = null;
+let cmpSlotB = null;
+state.compareMode = false;
+const cmpClickTrack = { id: null, at: 0, prevInPool: false };
+
+function cmpThumbFor(id) {
+  const it = state.items.find((x) => x.id === id);
+  if (it && it.thumb_url) return it.thumb_url;
+  const d = cmpCache.get(id);
+  if (d && d.images && d.images[0]) return d.images[0].thumb || d.images[0].url;
+  return "";
+}
+
+function syncCmpCardBadges() {
+  for (const card of document.querySelectorAll("#grid .card")) {
+    const id = card.dataset.id;
+    const ord = state.compareMode ? cmpIds.indexOf(id) : -1;
+    card.classList.toggle("cmp-picked", ord >= 0);
+    let b = card.querySelector(".cmp-order-badge");
+    if (state.compareMode && !b) {
+      const wrap = card.querySelector(".thumb-wrap");
+      if (wrap) {
+        b = document.createElement("span");
+        b.className = "cmp-order-badge";
+        wrap.insertBefore(b, wrap.firstChild);
+      }
+    }
+    if (b) {
+      if (!state.compareMode) b.remove();
+      else {
+        b.textContent = ord >= 0 ? "对比 " + (ord + 1) : "＋对比";
+        b.classList.toggle("on", ord >= 0);
+      }
+    }
+  }
+}
+
+function renderCmpModeBar() {
+  const cnt = $("cmpModeCount");
+  if (!cnt) return;
+  cnt.textContent = cmpIds.length + "/4";
+  $("btnCmpModeStart").disabled = cmpIds.length < 2;
+  $("btnCmpModeStart").textContent = cmpIds.length >= 2 ? `开始对比 (${cmpIds.length})` : "开始对比（需≥2张）";
+  $("cmpModeThumbs").innerHTML = cmpIds.map((id, i) => {
+    const th = cmpThumbFor(id);
+    return th ? `<img src="${esc(th)}" data-cmpbar-remove="${esc(id)}" title="第 ${i + 1} 张：点此移出对比池">` : "";
+  }).join("");
+}
+
+async function addToCompare(id) {
+  if (!id) return;
+  if (cmpIds.includes(id)) { toast("这张图已经在对比池里了", 1600); return; }
+  if (cmpIds.length >= 4) { toast("最多同时对比 4 张，先取消一张再加入", 2400); return; }
+  cmpIds.push(id);
+  renderCompareTray();
+  try {
+    const d = await apiFetch("/luori/api/detail?id=" + encodeURIComponent(id));
+    cmpCache.set(id, d);
+    renderCompareTray();
+  } catch (e) {
+    removeFromCompare(id);
+    toast("读取对比图片失败：" + e.message);
+  }
+}
+
+function removeFromCompare(id) {
+  let i = cmpIds.indexOf(id);
+  while (i >= 0) { cmpIds.splice(i, 1); i = cmpIds.indexOf(id); }
+  if (!$("modalCompare").classList.contains("hidden")) {
+    if (cmpIds.length < 2) closeCompareModal();
+    else renderCompareLayout();
+  }
+  renderCompareTray();
+}
+
+function toggleCompare(id) {
+  if (cmpIds.includes(id)) removeFromCompare(id);
+  else addToCompare(id);
+}
+
+function renderCompareTray() {
+  const tray = $("compareTray");
+  if (tray) {
+    tray.classList.toggle("hidden", state.compareMode || cmpIds.length === 0);
+    $("cmpTrayCount").textContent = cmpIds.length + "/4";
+    $("btnStartCompare").disabled = cmpIds.length < 2;
+    $("btnStartCompare").textContent = cmpIds.length >= 2 ? `开始对比 (${cmpIds.length})` : "开始对比（需≥2张）";
+    $("cmpTrayThumbs").innerHTML = cmpIds.map((id, i) => {
+      const th = cmpThumbFor(id);
+      return `<div class="cmp-chip" title="对比第 ${i + 1} 张：${esc(id)}">
+        ${th ? `<img src="${esc(th)}" alt="">` : `<div style="width:64px;height:52px;background:#120d1c;border-radius:6px"></div>`}
+        <button type="button" class="cmp-chip-x" data-cmp-remove="${esc(id)}" title="移出对比">✕</button>
+      </div>`;
+    }).join("");
+  }
+  renderCmpModeBar();
+  syncCmpCardBadges();
+}
+
+function setCompareMode(on) {
+  state.compareMode = !!on;
+  if ($("chkCompareMode")) $("chkCompareMode").checked = state.compareMode;
+  if ($("cmpModeBar")) $("cmpModeBar").classList.toggle("hidden", !state.compareMode);
+  if (!state.compareMode) {
+    cmpIds.length = 0;
+    cmpClickTrack.id = null;
+    cmpClickTrack.at = 0;
+    closeCompareModal();
+  }
+  renderCompareTray();
+}
+
+$("chkCompareMode").addEventListener("change", (e) => setCompareMode(e.target.checked));
+$("btnCmpModeClear").addEventListener("click", () => { cmpIds.length = 0; renderCompareTray(); });
+$("btnCmpModeDone").addEventListener("click", () => setCompareMode(false));
+$("btnCmpModeStart").addEventListener("click", openCompareModal);
+$("cmpModeBar").addEventListener("click", (e) => {
+  const rm = e.target.closest("[data-cmpbar-remove]");
+  if (rm) removeFromCompare(rm.dataset.cmpbarRemove);
+});
+
+$("compareTray").addEventListener("click", (e) => {
+  const rm = e.target.closest("[data-cmp-remove]");
+  if (rm) removeFromCompare(rm.dataset.cmpRemove);
+});
+$("btnClearCompare").addEventListener("click", () => { cmpIds.length = 0; renderCompareTray(); });
+$("btnStartCompare").addEventListener("click", openCompareModal);
+$("btnAddCompare").addEventListener("click", () => { if (state.detail) addToCompare(state.detail.id); });
+$("cmpClose").addEventListener("click", closeCompareModal);
+
+function closeCompareModal() {
+  $("modalCompare").classList.add("hidden");
+}
+
+function splitPromptTerms(text) {
+  return String(text || "").split(/[,，]/).map((s) => s.trim()).filter(Boolean);
+}
+
+function renderCmpPromptBlock(text, baseTerms, isBase) {
+  const terms = splitPromptTerms(text);
+  if (isBase) return `<div class="cmp-prompt">${esc(terms.join("，")) || "（空）"}</div>`;
+  const baseSet = new Set(baseTerms);
+  const curSet = new Set(terms);
+  const body = terms.map((t) => baseSet.has(t) ? esc(t) : `<span class="cmp-add">${esc(t)}</span>`).join("，") || "（空）";
+  const missing = [];
+  for (const t of baseTerms) if (!curSet.has(t) && !missing.includes(t)) missing.push(t);
+  const missHtml = missing.length ? `<div class="cmp-miss">B 相比 A 少掉的词：<span class="cmp-del">${missing.map(esc).join("</span>、<span class=\"cmp-del\">")}</span></div>` : "";
+  return `<div class="cmp-prompt">${body}</div>${missHtml}`;
+}
+
+function cmpLoraText(d) {
+  const list = detailLoraList(d) || [];
+  const names = list.map((l) => {
+    const nm = shortModelName(l.name || "") || String(l.name || "");
+    const w = l.model_strength != null ? l.model_strength : (l.strength != null ? l.strength : "");
+    return w !== "" ? `${nm}:${w}` : nm;
+  }).filter(Boolean);
+  return names.join("，");
+}
+
+function cmpParamMap(d, im) {
+  const p = d.params || {};
+  const st = (im && im.stage) || {};
+  const pick = (k) => st[k] !== undefined && st[k] !== null && st[k] !== "" ? st[k] : (p[k] !== undefined && p[k] !== null && p[k] !== "" ? p[k] : (k === "seed" ? (d.seed || "-") : "-"));
+  return {
+    "模型": shortModelName(p.model) || d.model_clean || "-",
+    "Seed": pick("seed"),
+    "Steps": pick("steps"),
+    "CFG": pick("cfg"),
+    "尺寸": im && im.w && im.h ? `${im.w}×${im.h}` : (p.size || "-"),
+    "采样器": pick("sampler"),
+    "调度器": pick("scheduler"),
+    "Denoise": pick("denoise"),
+    "LoRA": cmpLoraText(d) || "-",
+    "角标": d.badge || d.model_tag || "-",
+  };
+}
+
+function cmpAddedTerms(curText, baseText) {
+  const baseSet = new Set(splitPromptTerms(baseText));
+  const out = [];
+  for (const t of splitPromptTerms(curText)) if (!baseSet.has(t) && !out.includes(t)) out.push(t);
+  return out;
+}
+
+function isCmpSyncOn() {
+  return $("chkCmpSyncView") ? $("chkCmpSyncView").checked : true;
+}
+
+function cmpPaneEntry(slotKey) {
+  const id = slotKey === "A" ? cmpSlotA : cmpSlotB;
+  const d = id ? cmpCache.get(id) : null;
+  if (!d || !d.images || !d.images.length) return null;
+  let pos = d.images.findIndex((im) => im.idx === cmpCurIdx[id]);
+  if (pos < 0) pos = 0;
+  return { id, d, im: d.images[pos] || d.images[0], pos };
+}
+
+function fitWidthForPane(slotKey) {
+  const pane = document.querySelector(`.cmp-pane[data-cmp-slot="${slotKey}"]`);
+  const stage = pane && pane.querySelector(".cmp-pane-stage");
+  const entry = cmpPaneEntry(slotKey);
+  const img = stage && stage.querySelector("img");
+  const natW = (entry && (entry.im.w || img && img.naturalWidth)) || 800;
+  const natH = (entry && (entry.im.h || img && img.naturalHeight)) || 600;
+  const availW = (stage && stage.clientWidth) || 400;
+  const availH = (stage && stage.clientHeight) || 400;
+  return Math.min(natW, availW, availH * (natW / natH));
+}
+
+function applyCmpPaneView(slotKey) {
+  const pane = document.querySelector(`.cmp-pane[data-cmp-slot="${slotKey}"]`);
+  if (!pane) return;
+  const stage = pane.querySelector(".cmp-pane-stage");
+  const img = stage && stage.querySelector("img");
+  if (!stage || !img) return;
+  const v = cmpPaneView[slotKey];
+  stage.classList.toggle("orig", !!v.orig);
+  stage.classList.toggle("fit", !v.orig);
+  if (v.orig && v.curW > 0) {
+    img.style.width = Math.round(v.curW) + "px";
+    img.style.transform = `translate(${Math.round(v.panX)}px, ${Math.round(v.panY)}px)`;
+  } else {
+    img.style.width = "";
+    img.style.transform = "";
+  }
+}
+
+function setCmpPaneView(slotKey, next, skipSync = false) {
+  Object.assign(cmpPaneView[slotKey], next);
+  applyCmpPaneView(slotKey);
+  if (!skipSync && isCmpSyncOn()) {
+    const other = slotKey === "A" ? "B" : "A";
+    Object.assign(cmpPaneView[other], next);
+    applyCmpPaneView(other);
+  }
+}
+
+function renderCmpPaneHtml(slotKey, entry) {
+  const { id, d, im } = entry;
+  const meta = `${im.w && im.h ? im.w + "×" + im.h + " · " : ""}${fmtBytes(im.bytes)}`;
+  const tabs = d.images.length > 1 ? `<div class="cmp-pane-tabs">${d.images.map((im2, pi) =>
+    `<button type="button" data-cmp-tab-slot="${slotKey}" data-cmp-tab-pos="${pi}" class="${im2.idx === im.idx ? "active" : ""}">${esc(im2.tab || "图" + (pi + 1))}</button>`).join("")}</div>` : "";
+  return `<div class="cmp-pane" data-cmp-slot="${slotKey}">
+    <div class="cmp-pane-head">
+      <span><span class="cmp-pane-slot-tag">${slotKey}</span>#${esc(String(id).slice(-10))} ${d.star ? "★" : ""}</span>
+      <span class="cmp-pane-meta">${esc(meta)}</span>
+    </div>
+    <div class="cmp-pane-stage fit" title="滚轮以指针为中心缩放 · 按住左键拖动 · 双击切换适应/1:1">
+      <img class="cmp-pane-img" draggable="false" src="${esc(im.url || im.thumb || "")}" alt="">
+      ${tabs}
+    </div>
+  </div>`;
+}
+
+function renderCmpSideHtml(a, b) {
+  const keys = ["模型", "Seed", "Steps", "CFG", "尺寸", "采样器", "调度器", "Denoise", "LoRA", "角标"];
+  const ma = cmpParamMap(a.d, a.im);
+  const mb = cmpParamMap(b.d, b.im);
+  const kvRows = keys.map((k) => {
+    const diff = String(ma[k]) !== String(mb[k]);
+    return `<div class="cmp-kv-row ${diff ? "cmp-diff-row" : ""}"><span class="k">${esc(k)}</span><span class="v">${esc(ma[k])}</span><span class="v">${esc(mb[k])}</span></div>`;
+  }).join("");
+  const basePosTerms = splitPromptTerms(a.d.prompt);
+  const baseNegTerms = splitPromptTerms(a.d.negative);
+  return `
+    <div class="cmp-side-head">参数对比（A 左值 / B 右值 · 差异行黄底）</div>
+    <div class="cmp-kv-head"><span>参数</span><span>A · #${esc(String(a.id).slice(-6))}</span><span>B · #${esc(String(b.id).slice(-6))}</span></div>
+    <div class="cmp-kv-list">${kvRows}</div>
+    <div class="cmp-sub-title">正面提示词差异（B 相对 A）</div>
+    ${renderCmpPromptBlock(b.d.prompt, basePosTerms, false)}
+    <div class="cmp-sub-title">负面提示词差异（B 相对 A）</div>
+    ${renderCmpPromptBlock(b.d.negative, baseNegTerms, false)}
+    <div class="cmp-sub-title">快捷操作</div>
+    <div class="cmp-side-actions">
+      <button type="button" class="btn small primary-outline" data-cmp-wf="${esc(a.id)}">恢复 A 工作流</button>
+      <button type="button" class="btn small primary-outline" data-cmp-wf="${esc(b.id)}">恢复 B 工作流</button>
+      <button type="button" class="btn small" data-cmp-copy="${esc(a.id)}">复制 A 正面词</button>
+      <button type="button" class="btn small" data-cmp-copy="${esc(b.id)}">复制 B 正面词</button>
+      <button type="button" class="btn small" data-cmp-copy-diff="1">复制 B 多出的词</button>
+      <button type="button" class="btn small" data-cmp-open="${esc(a.id)}">详情打开 A</button>
+      <button type="button" class="btn small" data-cmp-open="${esc(b.id)}">详情打开 B</button>
+      <button type="button" class="btn small" data-cmp-star="A">${a.d.star ? "★ 取消星标 A" : "☆ 星标 A"}</button>
+      <button type="button" class="btn small" data-cmp-star="B">${b.d.star ? "★ 取消星标 B" : "☆ 星标 B"}</button>
+      <button type="button" class="btn small primary-outline" data-cmp-keep="A">保留 A，其余移入回收站</button>
+      <button type="button" class="btn small primary-outline" data-cmp-keep="B">保留 B，其余移入回收站</button>
+    </div>
+    <details class="cmp-ref-details"><summary style="font-size:12px;color:#bfb3d8;cursor:pointer;margin-top:12px">查看 A 的完整提示词（基准）</summary>
+      <div class="cmp-sub-title">A 正面词</div><div class="cmp-prompt cmp-ref-box">${esc(a.d.prompt || "（空）")}</div>
+      <div class="cmp-sub-title">A 负面词</div><div class="cmp-prompt cmp-ref-box">${esc(a.d.negative || "（空）")}</div>
+    </details>`;
+}
+
+function renderCmpStrip() {
+  $("cmpStrip").innerHTML = cmpIds.map((id) => {
+    const cls = id === cmpSlotA ? "cur-a" : (id === cmpSlotB ? "cur-b" : "");
+    const th = cmpThumbFor(id);
+    return `<div class="cmp-strip-chip ${cls}" title="#${esc(id)}">
+      ${th ? `<img src="${esc(th)}" data-cmp-chip-b="${esc(id)}" title="点图放入右侧 B 槽（A 不动）" alt="">` : ""}
+      <span class="cmp-strip-id">#${esc(String(id).slice(-6))}</span>
+      <div class="cmp-strip-slot-btns">
+        <button type="button" class="cmp-slot-mini ${id === cmpSlotA ? "on-a" : ""}" data-cmp-set-a="${esc(id)}">设A</button>
+        <button type="button" class="cmp-slot-mini ${id === cmpSlotB ? "on-b" : ""}" data-cmp-set-b="${esc(id)}">设B</button>
+      </div>
+    </div>`;
+  }).join("");
+  const showPairBtns = cmpIds.length > 2;
+  $("cmpPrevPair").classList.toggle("hidden", !showPairBtns);
+  $("cmpNextPair").classList.toggle("hidden", !showPairBtns);
+}
+
+function renderCompareLayout() {
+  const validIds = cmpIds.filter((id) => cmpCache.get(id));
+  if (validIds.length < 2) { closeCompareModal(); return; }
+  if (!validIds.includes(cmpSlotA)) cmpSlotA = validIds[0];
+  if (!validIds.includes(cmpSlotB) || cmpSlotB === cmpSlotA) cmpSlotB = validIds.find((x) => x !== cmpSlotA);
+  if (!cmpSlotB || cmpSlotB === cmpSlotA) { closeCompareModal(); return; }
+  cmpCurIdx[cmpSlotA] = cmpCurIdx[cmpSlotA] ?? cmpCache.get(cmpSlotA).images[0].idx;
+  cmpCurIdx[cmpSlotB] = cmpCurIdx[cmpSlotB] ?? cmpCache.get(cmpSlotB).images[0].idx;
+  const a = cmpPaneEntry("A");
+  const b = cmpPaneEntry("B");
+  $("cmpTitle").textContent = `图像对比（共选 ${cmpIds.length} 张 · 当前 A 左 / B 右）`;
+  renderCmpStrip();
+  $("cmpMainPanes").innerHTML = renderCmpPaneHtml("A", a) + renderCmpPaneHtml("B", b);
+  $("cmpSidePanel").innerHTML = renderCmpSideHtml(a, b);
+  applyCmpPaneView("A");
+  applyCmpPaneView("B");
+}
+
+function resetBothCmpView() {
+  setCmpPaneView("A", { orig: false, curW: 0, panX: 0, panY: 0 }, true);
+  setCmpPaneView("B", { orig: false, curW: 0, panX: 0, panY: 0 }, true);
+}
+
+function setCmpSlot(slotKey, id) {
+  if (!id || !cmpIds.includes(id)) return;
+  if (slotKey === "A") {
+    if (id === cmpSlotB) cmpSlotB = cmpSlotA;
+    cmpSlotA = id;
+  } else {
+    if (id === cmpSlotA) cmpSlotA = cmpSlotB;
+    cmpSlotB = id;
+  }
+  if (cmpSlotA === cmpSlotB) cmpSlotB = cmpIds.find((x) => x !== cmpSlotA) || cmpSlotB;
+  cmpCurIdx[id] = cmpCache.get(id).images[0].idx;
+  resetBothCmpView();
+  renderCompareLayout();
+}
+
+async function openCompareModal() {
+  if (cmpIds.length < 2) { toast("请先选择至少 2 张图加入对比"); return; }
+  const ids = cmpIds.slice();
+  const loaded = await Promise.all(ids.map((id) => apiFetch("/luori/api/detail?id=" + encodeURIComponent(id)).catch(() => null)));
+  const items = loaded.filter(Boolean);
+  if (items.length < 2) { toast("有卡片读取失败，剩余不足 2 张，无法对比"); return; }
+  for (const d of items) {
+    cmpCache.set(d.id, d);
+    cmpCurIdx[d.id] = d.images[0] ? d.images[0].idx : 0;
+  }
+  cmpSlotA = items[0].id;
+  cmpSlotB = items[1].id;
+  $("modalCompare").classList.remove("hidden");
+  resetBothCmpView();
+  renderCompareLayout();
+  if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+}
+
+$("cmpZoomIn").addEventListener("click", () => {
+  for (const s of ["A", "B"]) {
+    const v = cmpPaneView[s];
+    const curW = v.orig && v.curW > 0 ? v.curW : fitWidthForPane(s);
+    setCmpPaneView(s, { orig: true, curW: Math.min(12000, Math.round(curW * 1.25)), panX: v.panX, panY: v.panY }, true);
+  }
+});
+$("cmpZoomOut").addEventListener("click", () => {
+  for (const s of ["A", "B"]) {
+    const v = cmpPaneView[s];
+    const curW = v.orig && v.curW > 0 ? v.curW : fitWidthForPane(s);
+    const nextW = Math.round(curW / 1.25);
+    if (nextW <= fitWidthForPane(s) * 1.03) setCmpPaneView(s, { orig: false, curW: 0, panX: 0, panY: 0 }, true);
+    else setCmpPaneView(s, { orig: true, curW: nextW, panX: v.panX, panY: v.panY }, true);
+  }
+});
+$("cmpZoomReset").addEventListener("click", resetBothCmpView);
+$("cmpOrigBtn").addEventListener("click", () => {
+  for (const s of ["A", "B"]) {
+    const entry = cmpPaneEntry(s);
+    const natW = (entry && entry.im.w) || (entry && entry.im.naturalWidth) || 1200;
+    setCmpPaneView(s, { orig: true, curW: natW, panX: 0, panY: 0 }, true);
+  }
+});
+$("cmpSwapAB").addEventListener("click", () => {
+  const t = cmpSlotA; cmpSlotA = cmpSlotB; cmpSlotB = t;
+  renderCompareLayout();
+});
+for (const [btnId, dir] of [["cmpPrevPair", -1], ["cmpNextPair", 1]]) {
+  $(btnId).addEventListener("click", () => {
+    const n = cmpIds.length;
+    if (n < 3) return;
+    const ia = Math.max(0, cmpIds.indexOf(cmpSlotA));
+    cmpSlotA = cmpIds[(ia + dir + n) % n];
+    cmpSlotB = cmpIds[(ia + dir + 1 + n) % n];
+    cmpCurIdx[cmpSlotA] = cmpCache.get(cmpSlotA).images[0].idx;
+    cmpCurIdx[cmpSlotB] = cmpCache.get(cmpSlotB).images[0].idx;
+    resetBothCmpView();
+    renderCompareLayout();
+  });
+}
+
+$("cmpStrip").addEventListener("click", (e) => {
+  const sa = e.target.closest("[data-cmp-set-a]");
+  if (sa) { setCmpSlot("A", sa.dataset.cmpSetA); return; }
+  const sb = e.target.closest("[data-cmp-set-b]");
+  if (sb) { setCmpSlot("B", sb.dataset.cmpSetB); return; }
+  const chipB = e.target.closest("[data-cmp-chip-b]");
+  if (chipB) setCmpSlot("B", chipB.dataset.cmpChipB);
+});
+
+$("cmpMainPanes").addEventListener("click", (e) => {
+  const tab = e.target.closest("[data-cmp-tab-slot]");
+  if (!tab) return;
+  const slotKey = tab.dataset.cmpTabSlot;
+  const d = cmpCache.get(slotKey === "A" ? cmpSlotA : cmpSlotB);
+  if (!d || !d.images[Number(tab.dataset.cmpTabPos)]) return;
+  cmpCurIdx[d.id] = d.images[Number(tab.dataset.cmpTabPos)].idx;
+  renderCompareLayout();
+});
+
+$("cmpSidePanel").addEventListener("click", async (e) => {
+  const wfBtn = e.target.closest("[data-cmp-wf]");
+  if (wfBtn) { restoreWorkflowFor(wfBtn.dataset.cmpWf, cmpCurIdx[wfBtn.dataset.cmpWf] || 0); return; }
+  const cpBtn = e.target.closest("[data-cmp-copy]");
+  if (cpBtn) {
+    const d = cmpCache.get(cpBtn.dataset.cmpCopy);
+    if (d) copyText(d.prompt || "", "正面词");
+    return;
+  }
+  if (e.target.closest("[data-cmp-copy-diff]")) {
+    const a = cmpPaneEntry("A");
+    const b = cmpPaneEntry("B");
+    if (!a || !b) return;
+    const adds = [...cmpAddedTerms(b.d.prompt, a.d.prompt), ...cmpAddedTerms(b.d.negative, a.d.negative)];
+    copyText(adds.join(", "), "B 多出的词");
+    return;
+  }
+  const openBtn = e.target.closest("[data-cmp-open]");
+  if (openBtn) {
+    const id = openBtn.dataset.cmpOpen;
+    closeCompareModal();
+    const inItems = state.items.some((x) => x.id === id);
+    if (!inItems) {
+      state.page = 1;
+      state.q = "";
+      $("inpSearch").value = "";
+      state.simId = null;
+      renderSimBanner();
+      await loadList(true);
+    }
+    await openDetail(id);
+    return;
+  }
+  const starSlotBtn = e.target.closest("[data-cmp-star]");
+  if (starSlotBtn) {
+    await starCmpSlot(starSlotBtn.dataset.cmpStar, starSlotBtn);
+    return;
+  }
+  const keepBtn = e.target.closest("[data-cmp-keep]");
+  if (keepBtn) await keepOnlyFromCompare(keepBtn.dataset.cmpKeep, keepBtn);
+});
+
+function refreshCmpSidePanel() {
+  if ($("modalCompare").classList.contains("hidden")) return;
+  const a = cmpPaneEntry("A");
+  const b = cmpPaneEntry("B");
+  if (!a || !b) return;
+  const sc = $("cmpSidePanel").scrollTop;
+  $("cmpSidePanel").innerHTML = renderCmpSideHtml(a, b);
+  $("cmpSidePanel").scrollTop = sc;
+}
+
+async function starCmpSlot(slotKey, btn) {
+  const id = slotKey === "A" ? cmpSlotA : cmpSlotB;
+  const d = cmpCache.get(id);
+  if (!id || !d) return;
+  const next = !d.star;
+  if (btn) btn.disabled = true;
+  try {
+    await postJSON("/luori/api/star", { id, star: next });
+    d.star = next;
+    const it = state.items.find((x) => x.id === id);
+    if (it) { it.star = next; renderCards(); }
+    if (state.detail && state.detail.id === id) {
+      state.detail.star = next;
+      $("btnStar").textContent = next ? "★ 已加星标（点击取消）" : "☆ 加星标";
+    }
+    refreshCmpSidePanel();
+    toast(next ? "已给当前槽位加星标" : "已取消当前槽位星标", 1800);
+  } catch (err) {
+    toast("星标失败：" + err.message);
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function keepOnlyFromCompare(slotKey, btn) {
+  const keepId = slotKey === "A" ? cmpSlotA : cmpSlotB;
+  if (!keepId) return;
+  if (state.settings && state.settings.use_trash === false) {
+    toast("回收站已关闭：为防止批量误删不可恢复，已拦截「其余移入回收站」。请先在设置里开启回收站。", 4200);
+    return;
+  }
+  const others = cmpIds.filter((id) => id !== keepId && !(cmpCache.get(id) && cmpCache.get(id).trashed));
+  if (!others.length) {
+    toast("其余对比图已在回收站或不存在，没有需要移走的卡片", 2400);
+    return;
+  }
+  if (btn) btn.disabled = true;
+  try {
+    const r = await postJSON("/luori/api/trash", { ids: others });
+    const movedIds = Array.isArray(r.moved_ids) ? r.moved_ids : (r.trashed ? others : []);
+    if (movedIds.length) {
+      reviewUndoStack.push(movedIds.slice());
+      if (reviewUndoStack.length > 20) reviewUndoStack.shift();
+    }
+    const movedSet = new Set(movedIds);
+    for (let i = cmpIds.length - 1; i >= 0; i--) {
+      if (movedSet.has(cmpIds[i])) { cmpCache.delete(cmpIds[i]); cmpIds.splice(i, 1); }
+    }
+    closeCompareModal();
+    if (state.detail && movedSet.has(state.detail.id)) closeDetailAfterPurge();
+    if (lbState.detail && movedSet.has(lbState.detail.id)) closeLightbox();
+    await loadList(true);
+    renderCompareTray();
+    toast(`已保留 ${slotKey}，其余 ${movedIds.length} 张移入回收站 · 按 Ctrl+Z 或 U 撤销恢复`, 4200);
+  } catch (err) {
+    toast("保留筛选失败：" + err.message, 3600);
+    if (btn) btn.disabled = false;
+  }
+}
+
+$("cmpMainPanes").addEventListener("wheel", (e) => {
+  const stage = e.target.closest(".cmp-pane-stage");
+  if (!stage || e.target.closest("button")) return;
+  e.preventDefault();
+  const slotKey = stage.closest(".cmp-pane").dataset.cmpSlot;
+  const img = stage.querySelector("img");
+  if (!img) return;
+  const v = cmpPaneView[slotKey];
+  const rect = img.getBoundingClientRect();
+  const curW = rect.width || img.naturalWidth || 800;
+  const nextW = Math.max(80, Math.min(12000, Math.round(curW * (e.deltaY < 0 ? 1.15 : 1 / 1.15))));
+  const fitW = fitWidthForPane(slotKey);
+  if (e.deltaY > 0 && nextW <= fitW * 1.03) {
+    setCmpPaneView(slotKey, { orig: false, curW: 0, panX: 0, panY: 0 });
+    return;
+  }
+  const ratioX = curW > 0 ? (e.clientX - rect.left) / (rect.width || 1) : 0.5;
+  const ratioY = rect.height > 0 ? (e.clientY - rect.top) / (rect.height || 1) : 0.5;
+  const nextH = rect.height * (nextW / (curW || 1));
+  const sr = stage.getBoundingClientRect();
+  const newLeft = e.clientX - ratioX * nextW;
+  const newTop = e.clientY - ratioY * nextH;
+  const panX = (newLeft + nextW / 2) - (sr.left + sr.width / 2);
+  const panY = (newTop + nextH / 2) - (sr.top + sr.height / 2);
+  setCmpPaneView(slotKey, { orig: true, curW: nextW, panX, panY });
+}, { passive: false });
+
+const cmpDrag = { active: false, moved: false, slot: null, el: null, sx: 0, sy: 0, startX: 0, startY: 0, pid: null };
+
+$("cmpMainPanes").addEventListener("pointerdown", (e) => {
+  if (e.button !== 0) return;
+  const stage = e.target.closest(".cmp-pane-stage");
+  if (!stage || e.target.closest("button")) return;
+  const slotKey = stage.closest(".cmp-pane").dataset.cmpSlot;
+  cmpDrag.active = true;
+  cmpDrag.moved = false;
+  cmpDrag.slot = slotKey;
+  cmpDrag.el = stage;
+  cmpDrag.sx = e.clientX;
+  cmpDrag.sy = e.clientY;
+  cmpDrag.startX = cmpPaneView[slotKey].panX;
+  cmpDrag.startY = cmpPaneView[slotKey].panY;
+  cmpDrag.pid = e.pointerId;
+});
+
+$("cmpMainPanes").addEventListener("pointermove", (e) => {
+  if (!cmpDrag.active || e.pointerId !== cmpDrag.pid) return;
+  const dx = e.clientX - cmpDrag.sx;
+  const dy = e.clientY - cmpDrag.sy;
+  if (!cmpDrag.moved && Math.hypot(dx, dy) < 4) return;
+  const slotKey = cmpDrag.slot;
+  const v = cmpPaneView[slotKey];
+  if (!cmpDrag.moved) {
+    cmpDrag.moved = true;
+    try { cmpDrag.el.setPointerCapture(e.pointerId); } catch {}
+    if (!v.orig) v.curW = cmpDrag.el.querySelector("img").getBoundingClientRect().width || fitWidthForPane(slotKey);
+    cmpDrag.el.classList.add("dragging");
+  }
+  e.preventDefault();
+  const curW = v.curW || fitWidthForPane(slotKey);
+  const sr = cmpDrag.el.getBoundingClientRect();
+  const maxX = curW / 2 + sr.width / 2 - 40;
+  const maxY = curW * 1.5 / 2 + sr.height / 2 - 40;
+  v.orig = true;
+  v.panX = Math.max(-maxX, Math.min(maxX, cmpDrag.startX + dx));
+  v.panY = Math.max(-maxY, Math.min(maxY, cmpDrag.startY + dy));
+  setCmpPaneView(slotKey, { orig: true, curW: v.curW, panX: v.panX, panY: v.panY });
+});
+
+function endCmpDrag(e) {
+  if (!cmpDrag.active) return;
+  if (e && e.pointerId !== undefined && e.pointerId !== cmpDrag.pid) return;
+  try { if (cmpDrag.el && e && e.pointerId !== undefined) cmpDrag.el.releasePointerCapture(e.pointerId); } catch {}
+  if (cmpDrag.el) cmpDrag.el.classList.remove("dragging");
+  cmpDrag.active = false;
+  cmpDrag.pid = null;
+  cmpDrag.el = null;
+}
+$("cmpMainPanes").addEventListener("pointerup", endCmpDrag);
+$("cmpMainPanes").addEventListener("pointercancel", endCmpDrag);
+
+$("cmpMainPanes").addEventListener("dblclick", (e) => {
+  const stage = e.target.closest(".cmp-pane-stage");
+  if (!stage || e.target.closest("button")) return;
+  e.preventDefault();
+  const slotKey = stage.closest(".cmp-pane").dataset.cmpSlot;
+  if (cmpPaneView[slotKey].orig) setCmpPaneView(slotKey, { orig: false, curW: 0, panX: 0, panY: 0 });
+  else {
+    const entry = cmpPaneEntry(slotKey);
+    const natW = (entry && entry.im.w) || 1200;
+    setCmpPaneView(slotKey, { orig: true, curW: natW, panX: 0, panY: 0 });
+  }
+});
+
+const reviewUndoStack = [];
+let reviewBusy = false;
+
+function canHandleDetailHotkeys() {
+  if (!state.detail || $("detailBody").classList.contains("hidden")) return false;
+  if (state.editMode || state.detailDirty) return false;
+  const ae = document.activeElement;
+  if (ae && (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA" || ae.tagName === "SELECT" || ae.isContentEditable)) return false;
+  if (document.querySelectorAll(".modal-mask:not(.hidden)").length > 0) return false;
+  if (!$("lightbox").classList.contains("hidden")) return false;
+  if (!$("cardCtxMenu").classList.contains("hidden")) return false;
+  return true;
+}
+
+async function stepDetailReview(step) {
+  if (reviewBusy || !state.detail) return;
+  reviewBusy = true;
+  try {
+    const curId = state.detail.id;
+    let idx = state.items.findIndex((x) => x.id === curId);
+    if (idx === -1) idx = step > 0 ? -1 : 0;
+    let nextIdx = idx + step;
+    if (nextIdx >= state.items.length) {
+      if (state.page < state.pages) {
+        state.page += 1;
+        await loadList(true);
+        nextIdx = 0;
+      } else { toast("已经是最后一张了", 1500); return; }
+    } else if (nextIdx < 0) {
+      if (state.page > 1) {
+        state.page -= 1;
+        await loadList(true);
+        nextIdx = state.items.length - 1;
+      } else { toast("已经是第一张了", 1500); return; }
+    }
+    const target = state.items[Math.max(0, Math.min(nextIdx, state.items.length - 1))];
+    if (target) {
+      await openDetail(target.id);
+      $("detailPane").scrollTop = 0;
+    }
+  } finally {
+    reviewBusy = false;
+  }
+}
+
+async function toggleDetailStarHotkey() {
+  const d = state.detail;
+  if (!d) return;
+  const next = !d.star;
+  await postJSON("/luori/api/star", { id: d.id, star: next });
+  if (!state.detail || state.detail.id !== d.id) return;
+  state.detail.star = next;
+  $("btnStar").textContent = next ? "★ 已加星标（点击取消）" : "☆ 加星标";
+  const row = state.items.find((x) => x.id === d.id);
+  if (row) row.star = next;
+  renderCards();
+  if (state.starOnly) loadList(true);
+  toast(next ? "快捷键 S：已加星标" : "快捷键 S：已取消星标", 1300);
+}
+
+async function reviewTrashCurrent() {
+  if (!state.detail || reviewBusy) return;
+  if (state.view === "trash") { toast("回收站视图下已禁用 Del 快捷键，避免误操作", 2200); return; }
+  const useTrash = !state.settings || state.settings.use_trash !== false;
+  if (!useTrash) { toast("回收站已关闭：为防止不可恢复，已禁用键盘快捷删除（请用右键菜单手动确认）", 3400); return; }
+  reviewBusy = true;
+  const d = state.detail;
+  const idx = state.items.findIndex((x) => x.id === d.id);
+  try {
+    const r = await postJSON("/luori/api/trash", { ids: [d.id] });
+    if (r.trashed) {
+      reviewUndoStack.push([d.id]);
+      if (reviewUndoStack.length > 20) reviewUndoStack.shift();
+    }
+    closeDetailAfterPurge();
+    await loadList(true);
+    let target = null;
+    if (state.items.length) {
+      target = state.items[Math.min(Math.max(0, idx), state.items.length - 1)];
+    } else if (state.page > 1) {
+      state.page -= 1;
+      await loadList(true);
+      target = state.items[state.items.length - 1] || null;
+    }
+    if (target) {
+      await openDetail(target.id);
+      $("detailPane").scrollTop = 0;
+    }
+    toast(r.trashed ? "已移入回收站并切到下一张 · Ctrl+Z 或 U 撤销恢复" : "已直接删除（未进回收站）", 2400);
+  } catch (e) {
+    toast("快捷删除失败：" + e.message);
+  } finally {
+    reviewBusy = false;
+  }
+}
+
+async function undoReviewTrash() {
+  if (!reviewUndoStack.length) { toast("没有可撤销的快捷删除记录", 1600); return; }
+  const ids = reviewUndoStack.pop();
+  try {
+    const r = await postJSON("/luori/api/trash/restore", { ids });
+    await loadList(true);
+    if (r.restored > 0) toast(`已撤销：从回收站恢复了 ${r.restored} 张图`, 2600);
+    else toast("撤销未完成：这些图可能已不在回收站", 2600);
+  } catch (e) {
+    reviewUndoStack.push(ids);
+    toast("撤销恢复失败：" + e.message);
+  }
+}
+
+function canUndoReviewInContext() {
+  const ae = document.activeElement;
+  if (ae && (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA" || ae.tagName === "SELECT" || ae.isContentEditable)) return false;
+  if (!$("lightbox").classList.contains("hidden")) return false;
+  const openModals = Array.from(document.querySelectorAll(".modal-mask:not(.hidden)"));
+  if (openModals.some((m) => m.id !== "modalCompare")) return false;
+  if (!$("cardCtxMenu").classList.contains("hidden")) return false;
+  return true;
+}
+
+function handleDetailHotkeys(e) {
+  const canUndoCombo = (e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && (e.key === "z" || e.key === "Z");
+  if (canUndoCombo) {
+    if (canHandleDetailHotkeys() || canUndoReviewInContext()) { e.preventDefault(); undoReviewTrash(); }
+    return;
+  }
+  if (e.altKey || e.ctrlKey || e.metaKey) return;
+  if ((e.key === "u" || e.key === "U") && !e.repeat && canUndoReviewInContext()) { e.preventDefault(); undoReviewTrash(); return; }
+  if (!canHandleDetailHotkeys()) return;
+  if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
+    e.preventDefault();
+    stepDetailReview(e.key === "ArrowLeft" ? -1 : 1);
+    return;
+  }
+  if (e.repeat) return;
+  const k = e.key;
+  if (k === "s" || k === "S") {
+    e.preventDefault();
+    toggleDetailStarHotkey().catch((err) => toast("星标失败：" + err.message));
+  } else if (k === "n" || k === "N") {
+    e.preventDefault();
+    $("btnToggleNsfw").click();
+  } else if (k === "Delete") {
+    e.preventDefault();
+    reviewTrashCurrent();
+  } else if (k === "u" || k === "U") {
+    e.preventDefault();
+    undoReviewTrash();
+  }
+}
 
 initBadgePicker();
 initManualBadgeChips();

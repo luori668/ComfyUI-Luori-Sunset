@@ -28,8 +28,15 @@
           <button type="button" data-dir="uploads">uploads（图片原图副本）</button>
           <button type="button" data-dir="thumbs">thumbs（缩略图）</button>
           <button type="button" data-dir="trash_bin">trash_bin（回收站隔离的原图）</button>
+          <button type="button" data-dir="backups">backups（图库数据自动/手动备份包）</button>
         </span>
       </span>
+      <label class="switch-wrap toggle-label cmp-mode-switch" title="开启后单击卡片任意位置加入/移出对比池（最多4张），双击放大看原图，右键菜单照常可用；选好点「开始对比」">
+        <input type="checkbox" id="chkCompareMode">
+        <span class="slider"></span>
+        <span>图像对比</span>
+      </label>
+      <button type="button" class="navtab-action" id="btnUnloadNsfwTop" title="卸载已加载的 NSFW 识别模型并释放显存（下次识别会自动重新加载）">卸载NSFW模型</button>
     </nav>
   </div>
   <div class="top-actions">
@@ -49,7 +56,7 @@
 </header>
 
 <div class="toolbar" id="filterBar">
-  <input type="search" id="inpSearch" class="search-input" placeholder="搜索提示词 / 模型 / LoRA / 文件名（空格分隔多个词）">
+  <input type="search" id="inpSearch" class="search-input" placeholder="搜索提示词/模型/LoRA（空格分词，-词 排除）">
   <label class="chk toggle-label"><input type="checkbox" id="chkStarOnly"><span class="slider"></span><span>只看星标</span></label>
   <label class="chk toggle-label"><input type="checkbox" id="chkDupOnly"><span class="slider"></span><span>只看重复词</span></label>
   <label class="chk toggle-label" title="开启后，标记为 NSFW 的卡片与详情大图会被模糊遮挡；点卡片右下角小眼睛可临时看清这一张"><input type="checkbox" id="chkNsfwBlur"><span class="slider"></span><span>模糊 NSFW</span></label>
@@ -72,6 +79,7 @@
   <div class="batchbar" id="batchIdleBar">
     <button type="button" class="btn small primary-outline" id="btnEnterBatch">☑ 批量选择</button>
     <span class="batch-hint">开启后可勾选图片进行批量删除、导出、入库或恢复</span>
+    <button type="button" class="btn small" id="btnSimClean" title="按画面内容哈希自动聚类高度相似的图（纯本地计算，不下载模型），批量把重复图移入回收站">相似图清理</button>
     <div id="idleStaged" class="batch-group hidden">
       <button type="button" class="btn small primary" data-act="stage_in_all">全部入库</button>
       <button type="button" class="btn small danger-outline" data-act="clear_staged">清空暂存池（移入回收站）</button>
@@ -100,6 +108,19 @@
       <button type="button" class="btn small" id="btnExitBatch">取消 (Esc)</button>
     </div>
   </div>
+</div>
+
+<div class="sim-banner hidden" id="simBanner">
+  <span>🔎 正在看与 <b id="simRefText"></b> 画面相似的图（按相似度排序，不含参考图本身）</span>
+  <label>相似范围
+    <select id="selSimTh">
+      <option value="6">极像（差≤6）</option>
+      <option value="10">很像（差≤10）</option>
+      <option value="14" selected>相似（差≤14）</option>
+      <option value="20">宽泛（差≤20）</option>
+    </select>
+  </label>
+  <button type="button" class="btn small" id="btnExitSim">退出相似查找</button>
 </div>
 
 <main class="layout">
@@ -161,9 +182,12 @@
         <button class="btn small" id="btnToggleNsfw" type="button">标记 NSFW</button>
         <button class="btn small primary-outline" id="btnDetectNsfw" type="button" title="用本地 AI 图像模型直接看图片内容判断是否 NSFW（无需提示词；首次使用若无本地模型会自动下载约328MB识别模型）">AI 识别 NSFW</button>
         <button class="btn small primary-outline" id="btnRescanMeta" type="button" title="重新读取原图内的工作流、提示词、模型、LoRA、采样参数并自动录入">↻ 重新扫描元数据</button>
+        <button class="btn small" id="btnSimFind" type="button" title="查找图库里画面与这张相似的图（纯本地图像哈希计算）">找相似图</button>
+        <button class="btn small primary-outline" id="btnAddCompare" type="button" title="加入左下角对比托盘，可选 2~4 张并排对比参数和提示词差异">＋ 加入对比</button>
         <button class="btn small span2 unblur-btn hidden" id="btnDetailUnblur" type="button">临时查看清晰原图（刷新或切换后恢复模糊）</button>
         <button class="btn small span2 danger-solid" id="btnPurgeDetail" type="button" title="彻底删除这张卡的所有数据、库内副本和缩略图，可选择一并永久删除 output 原图">彻底删除此图（整条链路不可恢复）</button>
       </div>
+      <div class="kbd-hint" id="kbdHint">快捷键：←/→ 切上/下张 · S 星标 · N 切 NSFW · Del 进回收站 · Ctrl+Z 或 U 撤销恢复（仅非编辑、非输入状态时生效）</div>
 
       <div class="badge-view" id="badgeViewBar">
         <span>角标：</span><span class="badge-view-tag" id="dBadgeViewText">-</span>
@@ -232,6 +256,14 @@
       <input type="checkbox" id="sAutoNsfwDetect">
       <span>自动识别 NSFW（开启后拖图上传自动勾选 NSFW、自动收图后台补标；首次若无本地模型会自动下载约328MB识别模型）</span>
     </label>
+    <label class="row-line">
+      <input type="checkbox" id="sNsfwUseCpu">
+      <span>NSFW 识别只用 CPU（不占用显卡显存、不与出图抢 GPU；下次识别生效）</span>
+    </label>
+    <label class="row-line">
+      <input type="checkbox" id="sNsfwWhenIdle">
+      <span>只在 ComfyUI 空闲时自动识别 NSFW（有任务在跑或排队时先等待，手动点识别不受限）</span>
+    </label>
       <div class="row-line">
         <span>NSFW 判定阈值（0.5~0.99，越高越严格、越低越容易判为擦边，默认 0.9）：</span>
         <input type="number" id="sNsfwThreshold" min="0.5" max="0.99" step="0.05" style="width:90px">
@@ -240,6 +272,7 @@
         <span id="nsfwModelStateText" style="color:#bdb0d6;font-size:12px">AI 识别模型：检测中…</span>
         <span id="nsfwModelReadyTag" class="nsfw-ready-tag hidden">✓ 模型已就位</span>
         <button type="button" class="btn small" id="btnPrepareNsfwModel" title="提前下载 AI 识别模型（约 328MB），下载时右下角会显示进度条">下载 / 检查识别模型</button>
+        <button type="button" class="btn small" style="white-space:nowrap" id="btnUnloadNsfwModel" title="卸载已加载的识别模型并释放显存（下次识别会自动重新加载）">卸载模型释放显存</button>
       </div>
     <div class="row-line">默认模式：
       <select id="sMode">
@@ -251,10 +284,14 @@
       <span>条数上限（0 = 不限）：</span>
       <input type="number" id="sLimit" min="0" step="500" style="width:120px">
     </label>
-    <label class="row-line">
-      <input type="checkbox" id="sCopyOrig">
-      <span>原图无损复制进落日图库目录（推荐：防清 output 丢大图，保留 PNG 内嵌工作流，可直接恢复整流；关闭则存 WebP q95 省硬盘）</span>
-    </label>
+    <div class="row-line">
+      <span style="flex-shrink:0">入库图片存放方式：</span>
+      <select id="sStoreMode" style="flex:1;min-width:0;max-width:100%;box-sizing:border-box;background:#100c16;color:#ece8f4;border:1px solid #3b3052;border-radius:7px;padding:6px 8px">
+        <option value="lossless" title="无损复制原图进图库（推荐：防清 output 丢大图，PNG 内嵌工作流可直接恢复）">无损复制原图进图库（推荐，防清 output 丢图）</option>
+        <option value="webp" title="转高质量 WebP q95 存图库（省 60%~80% 空间，工作流存同名 sidecar 文件）">转 WebP q95（省 60%~80% 空间）</option>
+        <option value="link" title="只引用 output 原图、不复制大图（仅自动收图生效，最省空间；注意：output 原图删了只剩缩略图）">只引用 output 不复制（仅自动收图）</option>
+      </select>
+    </div>
     <label class="row-line">
       <input type="checkbox" id="sIncludePreview">
       <span>暂存池模式下，没有正式保存图时也允许收 PreviewImage 预览图</span>
@@ -268,8 +305,33 @@
       <span>删图时同时清理 output 里的原图。<b class="warn-text">开启后：若进回收站，output 原图会被移到回收站隔离区（恢复时搬回、清空回收站才真删）；若不进回收站，将直接永久删除 output 原图。</b></span>
     </label>
     <div class="row-line">
+      <span style="flex-shrink:0">回收站超过</span>
+      <input type="number" id="sTrashAutoDays" min="0" max="3650" step="1" style="width:80px">
+      <span>天自动彻底清理（0 = 不自动清理；只清理升级后入站带时间记录的条目，不可恢复）</span>
+    </div>
+    <div class="row-line">
       <span style="flex-shrink:0">手动添加默认角标：</span>
       <input type="text" id="sManualBadge" maxlength="16" placeholder="留空不指定；填 K2 则手动添加识别不出模型的图默认标 K2" style="flex:1;background:#100c16;color:#ece8f4;border:1px solid #3b3052;border-radius:7px;padding:6px 8px;outline:none">
+    </div>
+    <div class="sec-title" style="margin-top:12px">磁盘占用与一键清理</div>
+    <div class="row-line" style="font-size:12px;color:#cfc4e6"><span id="storageInfoText" style="flex:1">磁盘占用读取中…</span></div>
+    <div class="row-line" style="gap:8px;flex-wrap:wrap">
+      <button type="button" class="btn small" id="btnCleanOrphans">清理无引用残留文件</button>
+      <button type="button" class="btn small" id="btnCleanExpiredTrash">按上方天数清理超期项</button>
+      <button type="button" class="btn small danger-outline" id="btnEmptyTrashFromSettings">一键清空回收站</button>
+      <button type="button" class="btn small" id="btnOpenUploadsDir">打开图库存档目录</button>
+    </div>
+    <div class="sec-title" style="margin-top:12px">数据备份（自动保留最近 20 份 .json.gz 压缩备份，只备数据索引不含图片）</div>
+    <div id="trashBrokenWarn" class="backup-broken hidden">⚠ trash.json 处于损坏写保护状态</div>
+    <div id="backupBrokenWarn" class="backup-broken hidden">⚠ 检测到 gallery.json 处于损坏写保护状态，已禁止写入覆盖原文件。请从下方选一份正常的历史备份恢复（恢复前会自动留存当前状态）。</div>
+    <div class="row-line" style="font-size:12px;color:#cfc4e6">
+      <span id="backupSummaryText" style="flex:1">备份信息读取中…</span>
+      <button type="button" class="btn small" id="btnOpenBackupDir" title="打开本地备份文件夹">打开备份目录</button>
+    </div>
+    <div class="row-line" style="gap:8px;flex-wrap:wrap">
+      <button type="button" class="btn small primary-outline" id="btnManualBackup">立即手动备份</button>
+      <select id="selBackupList" style="flex:1;min-width:160px;background:#100c16;color:#ece8f4;border:1px solid #3b3052;border-radius:7px;padding:6px"></select>
+      <button type="button" class="btn small danger-outline" id="btnRestoreBackup">恢复所选备份</button>
     </div>
     <div class="modal-foot">
       <button class="btn" data-close="modalSettings">取消</button>
@@ -363,8 +425,9 @@
     <img id="lbImg" draggable="false" alt="" title="滚轮以指针为中心缩放，按住左键拖动图片，双击切换适应窗口 / 1:1 原尺寸">
     <div class="lb-blur-tip hidden" id="lbBlurTip"><button type="button" class="btn" id="lbUnblurBtn">NSFW 已模糊 · 点击临时查看清晰原图</button></div>
   </div>
-  <button type="button" class="lb-nav lb-prev hidden" id="lbPrev">‹</button>
-  <button type="button" class="lb-nav lb-next hidden" id="lbNext">›</button>
+  <button type="button" class="lb-nav lb-prev" id="lbPrev" title="上一张卡片（←）">‹</button>
+  <button type="button" class="lb-nav lb-next" id="lbNext" title="下一张卡片（→）">›</button>
+  <div class="lb-stages hidden" id="lbStages"></div>
   <div class="lb-foot" id="lbFoot"></div>
 </div>
 
@@ -372,6 +435,79 @@
   <div class="nsfw-dl-head"><span id="nsfwDlTitle">AI 识别模型下载中</span><span id="nsfwDlPct">0%</span></div>
   <div class="nsfw-dl-track"><div class="nsfw-dl-bar" id="nsfwDlBar"></div></div>
   <div class="nsfw-dl-sub" id="nsfwDlSub"></div>
+</div>
+
+<div class="compare-tray hidden" id="compareTray">
+  <div class="cmp-tray-head">
+    <span class="cmp-tray-title">⇄ 多图对比 <b id="cmpTrayCount">0/4</b></span>
+    <div class="cmp-tray-actions">
+      <button type="button" class="btn mini primary" id="btnStartCompare">开始对比</button>
+      <button type="button" class="btn mini" id="btnClearCompare">清空</button>
+    </div>
+  </div>
+  <div class="cmp-tray-thumbs" id="cmpTrayThumbs"></div>
+</div>
+
+<div class="cmp-mode-bar hidden" id="cmpModeBar">
+  <span class="cmp-mode-tip"><b>图像对比勾选</b>：单击进/出池 · 双击看原图</span>
+  <div class="cmp-mode-thumbs" id="cmpModeThumbs"></div>
+  <span class="cmp-mode-count" id="cmpModeCount">0/4</span>
+  <button type="button" class="btn small" id="btnCmpModeClear">清空</button>
+  <button type="button" class="btn small primary" id="btnCmpModeStart" disabled>开始对比</button>
+  <button type="button" class="btn small" id="btnCmpModeDone" title="退出勾选模式并清空对比池">退出勾选</button>
+</div>
+
+<div class="modal-mask compare-mask hidden" id="modalCompare">
+  <div class="cmp-topbar">
+    <div class="cmp-top-left">
+      <span class="cmp-title" id="cmpTitle">图像对比</span>
+      <span class="cmp-tip">参数差异行黄底 · 提示词 B 相对 A：绿=多出的词，红删除线=少掉的词</span>
+    </div>
+    <div class="cmp-top-actions">
+      <label class="switch-wrap cmp-sync-label" title="开启后任意一边滚轮缩放或左键拖动，另一边同步跟随"><input type="checkbox" id="chkCmpSyncView" checked><span>联动缩放/拖动</span></label>
+      <button type="button" class="btn small" id="cmpZoomOut">缩小 -</button>
+      <button type="button" class="btn small" id="cmpZoomReset">适应窗口</button>
+      <button type="button" class="btn small" id="cmpZoomIn">放大 +</button>
+      <button type="button" class="btn small" id="cmpOrigBtn" title="两侧按原始像素尺寸显示">1:1 原尺寸</button>
+      <button type="button" class="btn small" id="cmpClose">关闭 Esc</button>
+    </div>
+  </div>
+  <div class="cmp-strip-bar">
+    <button type="button" class="btn small" id="cmpPrevPair" title="自动换上一对组合">◀ 上一对</button>
+    <div class="cmp-strip" id="cmpStrip"></div>
+    <button type="button" class="btn small" id="cmpNextPair" title="自动换下一对组合">下一对 ▶</button>
+    <button type="button" class="btn small" id="cmpSwapAB" title="左右两张互换位置">⇄ 交换 A/B</button>
+  </div>
+  <div class="cmp-body" id="cmpBody">
+    <div class="cmp-main-panes" id="cmpMainPanes"></div>
+    <aside class="cmp-side-panel" id="cmpSidePanel"></aside>
+  </div>
+</div>
+
+<div class="modal-mask hidden" id="modalSimClean">
+  <div class="modal sim-modal">
+    <div class="modal-title"><span>相似图清理（按画面内容哈希分组）</span> <button class="btn small modal-x" type="button" data-close="modalSimClean">✕</button></div>
+    <div class="sim-clean-bar">
+      <span id="simCleanSummary">正在计算哈希并分组…</span>
+      <label>分组严格度
+        <select id="selCleanTh">
+          <option value="4">极严（差≤4，几乎同一张）</option>
+          <option value="6" selected>严格（差≤6，推荐默认）</option>
+          <option value="8">稍宽（差≤8，含微调版本）</option>
+        </select>
+      </label>
+      <button type="button" class="btn small" id="btnSimRegroup">重新分组</button>
+    </div>
+    <div class="sim-clean-bar">
+      <button type="button" class="btn small primary-outline" id="btnSimRecommend">恢复推荐勾选</button>
+      <button type="button" class="btn small" id="btnSimUncheckAll">全不选</button>
+      <span class="sel-count" id="simCleanSelCount">已选 0 张</span>
+      <div style="flex:1"></div>
+      <button type="button" class="btn small danger-solid" id="btnSimTrashSel" disabled>移入回收站选中项 (0)</button>
+    </div>
+    <div class="sim-clean-note">规则：星标图永不自动勾选；默认只勾「推荐保留那张之外」的非星标图。点击所有操作均只移入回收站（可恢复，详情面板按 Ctrl+Z 也可撤销）。</div>
+    <div class="sim-clean-groups" id="simCleanGroups"></div>
+  </div>
 </div>
 
 <div class="toast" id="toast"></div>
