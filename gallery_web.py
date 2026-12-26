@@ -155,6 +155,8 @@ def _summary(row, dup_map, trashed=False):
         "snippet": text[:220],
         "star": bool(row.get("star")),
         "staged": bool(row.get("staged")),
+        "nsfw": bool(row.get("nsfw")),
+        "nsfw_score": row.get("nsfw_score"),
         "trashed": bool(trashed),
         "created": row.get("created") or "",
         "source": row.get("source") or "",
@@ -231,6 +233,7 @@ async def api_list(request):
     search = (q.get("q") or "").strip()
     star_only = q.get("star") == "1"
     dup_only = q.get("dup") == "1"
+    nsfw_filter = q.get("nsfw_filter") or ""
     model = q.get("model") or ""
     sort = q.get("sort") or "new"
     try:
@@ -263,6 +266,10 @@ async def api_list(request):
     filtered = [r for r in pool if _matches(r, search, star_only, dup_map, model)]
     if dup_only:
         filtered = [r for r in filtered if dup_map.get(str(r.get("prompt") or "").strip(), 1) > 1]
+    if nsfw_filter == "hide":
+        filtered = [r for r in filtered if not r.get("nsfw")]
+    elif nsfw_filter == "only":
+        filtered = [r for r in filtered if r.get("nsfw")]
     if sort == "old":
         filtered.sort(key=lambda r: str(r.get("created") or ""))
     elif sort == "star":
@@ -340,6 +347,8 @@ def _detail_payload(row, trashed):
         "trashed": trashed,
         "staged": bool(row.get("staged")),
         "star": bool(row.get("star")),
+        "nsfw": bool(row.get("nsfw")),
+        "nsfw_score": row.get("nsfw_score"),
         "prompt": row.get("prompt") or "",
         "negative": row.get("negative") or "",
         "seed": row.get("seed") or "",
@@ -598,6 +607,8 @@ async def api_update(request):
                 hit_row["negative"] = str(body.get("negative") or "")
             if "source" in body:
                 hit_row["source"] = str(body.get("source") or "").strip()[:80] or "手动"
+            if "nsfw" in body:
+                hit_row["nsfw"] = bool(body.get("nsfw"))
             if "badge" in body:
                 hit_row["badge"] = re.sub(r"\s+", "", str(body.get("badge") or ""))[:16]
             params = dict(hit_row.get("params") or {})
@@ -927,3 +938,388 @@ routes.post("/luori/api/trash/empty")(api_trash_empty)
 routes.get("/luori/api/workflow")(api_workflow)
 routes.post("/luori/api/open_folder")(api_open_folder)
 routes.post("/luori/api/open_output")(api_open_output)
+
+
+def _auto_tag_for(meta, filename=""):
+    params = meta.get("params") or {}
+    hay = "\n".join([str(params.get("model") or ""), str(filename or "")])
+    tag = _match_badge(hay)
+    if tag:
+        return tag
+    loras = meta.get("loras") or []
+    lnames = " ".join(str(x.get("name") or "") for x in loras if isinstance(x, dict))
+    return _match_badge(lnames)
+
+
+def _meta_public(meta, filename=""):
+    return {
+        "has_meta": bool(meta.get("has_meta")),
+        "source_type": meta.get("source_type") or "unknown",
+        "prompt": meta.get("prompt") or "",
+        "negative": meta.get("negative") or "",
+        "params": meta.get("params") or {},
+        "loras": meta.get("loras") or [],
+        "has_workflow": bool(meta.get("has_workflow")),
+        "badge_auto": _auto_tag_for(meta, filename),
+    }
+
+
+async def api_parse_meta(request):
+    try:
+        multipart = await request.multipart()
+        payload = None
+        name = ""
+        async for part in multipart:
+            if part.name == "image" and part.filename is not None:
+                chunks = []
+                size = 0
+                while True:
+                    chunk = await part.read_chunk()
+                    if not chunk:
+                        break
+                    size += len(chunk)
+                    if size > kg.MAX_UPLOAD:
+                        return web.json_response({"error": "too_large"}, status=413)
+                    chunks.append(chunk)
+                payload = b"".join(chunks)
+                name = part.filename or ""
+        if payload is None:
+            return web.json_response({"error": "image_required"}, status=400)
+        suffix = Path(name).suffix.lower()
+        if suffix not in kg._IMG_SUFFIXES:
+            suffix = ".png"
+        tmp = kg.UPLOADS.parent / ("_meta_probe_" + os.urandom(6).hex() + suffix)
+        kg._ensure()
+        ai_res = None
+        ai_err = ""
+        try:
+            tmp.write_bytes(payload)
+            meta = kg.parse_image_metadata(tmp)
+            if kg.get_settings()["auto_nsfw_detect"]:
+                try:
+                    ai_res = await kg.detect_nsfw_async(tmp)
+                except Exception as exc:
+                    ai_err = str(exc)[:200]
+        finally:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+        out = _meta_public(meta, name)
+        out["ok"] = True
+        if ai_res is not None:
+            out["nsfw_ai"] = bool(ai_res["nsfw"])
+            out["nsfw_score"] = ai_res["score"]
+            out["nsfw_threshold"] = ai_res["threshold"]
+        if ai_err:
+            out["nsfw_ai_error"] = ai_err
+        return web.json_response(out, headers={"Cache-Control": "no-store"})
+    except Exception as exc:
+        return web.json_response({"error": str(exc)[:120]}, status=400)
+
+
+async def api_nsfw_model_status(request):
+    info = kg.nsfw_model_info()
+    info["ok"] = True
+    return web.json_response(info, headers={"Cache-Control": "no-store"})
+
+
+async def api_nsfw_model_prepare(request):
+    if kg.nsfw_model_info().get("downloading"):
+        return web.json_response({"ok": True, "already": True}, headers={"Cache-Control": "no-store"})
+    try:
+        r = await kg.prepare_nsfw_model_async()
+        return web.json_response({"ok": True, "installed": bool(r.get("installed"))}, headers={"Cache-Control": "no-store"})
+    except Exception as exc:
+        return web.json_response({"ok": False, "error": str(exc)[:240]}, status=500)
+
+
+async def api_detect_nsfw(request):
+    ctype = (request.content_type or "").lower()
+    if "multipart/form-data" in ctype:
+        try:
+            multipart = await request.multipart()
+            payload = None
+            async for part in multipart:
+                if part.name == "image":
+                    payload = await part.read()
+            if not payload:
+                return web.json_response({"error": "image_required"}, status=400)
+            if len(payload) > kg.MAX_UPLOAD:
+                return web.json_response({"error": "too_large"}, status=413)
+            res = await kg.detect_nsfw_async(payload)
+            out = dict(res)
+            out["ok"] = True
+            return web.json_response(out, headers={"Cache-Control": "no-store"})
+        except Exception as exc:
+            return web.json_response({"ok": False, "error": str(exc)[:240]}, status=400)
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    item_id = str((body or {}).get("id") or "")
+    if item_id:
+        with kg._save_lock:
+            target_row = None
+            target_trash = False
+            for is_trash in (False, True):
+                data = kg._read_trash() if is_trash else kg._read()
+                for row in data.get("items", []):
+                    if row.get("id") == item_id:
+                        target_row = row
+                        target_trash = is_trash
+                        break
+                if target_row is not None:
+                    break
+        if target_row is None:
+            return web.json_response({"ok": False, "error": "not_found"}, status=404)
+        probe = kg._row_nsfw_probe_path(target_row)
+        if not probe:
+            return web.json_response({"ok": False, "error": "找不到该卡片的图片文件，无法识别"}, status=400)
+        try:
+            res = await kg.detect_nsfw_async(str(probe))
+        except Exception as exc:
+            return web.json_response({"ok": False, "error": str(exc)[:240]}, status=400)
+        with kg._save_lock:
+            data2 = kg._read_trash() if target_trash else kg._read()
+            for r2 in data2.get("items", []):
+                if r2.get("id") == item_id:
+                    r2["nsfw"] = bool(res["nsfw"])
+                    r2["nsfw_score"] = res["score"]
+                    if target_trash:
+                        kg._write_trash(data2)
+                    else:
+                        kg._write(data2)
+                    break
+        return web.json_response({"ok": True, "id": item_id, "nsfw": bool(res["nsfw"]), "score": res["score"], "threshold": res["threshold"]}, headers={"Cache-Control": "no-store"})
+    return web.json_response({"ok": False, "error": "bad_request"}, status=400)
+
+
+async def api_nsfw(request):
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"error": "bad_request"}, status=400)
+    item_id = str(body.get("id") or "")
+    flag = bool(body.get("nsfw"))
+    with kg._save_lock:
+        for is_trash in (False, True):
+            data = kg._read_trash() if is_trash else kg._read()
+            for row in data.get("items", []):
+                if row.get("id") == item_id:
+                    row["nsfw"] = flag
+                    if is_trash:
+                        kg._write_trash(data)
+                    else:
+                        kg._write(data)
+                    return web.json_response({"ok": True, "id": item_id, "nsfw": flag})
+    return web.json_response({"error": "not_found"}, status=404)
+
+
+async def api_rescan(request):
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"error": "bad_request"}, status=400)
+    item_id = str(body.get("id") or "")
+    try:
+        idx = max(0, int(body.get("idx") or 0))
+    except ValueError:
+        idx = 0
+    with kg._save_lock:
+        for is_trash in (False, True):
+            data = kg._read_trash() if is_trash else kg._read()
+            hit_row = None
+            for row in data.get("items", []):
+                if row.get("id") == item_id:
+                    hit_row = row
+                    break
+            if hit_row is None:
+                continue
+            imgs = kg._row_images(hit_row)
+            ent = imgs[idx] if idx < len(imgs) else (imgs[0] if imgs else {})
+            candidates = []
+            loc = kg._locate_image(hit_row, ent)
+            if loc and loc.is_file():
+                candidates.append(loc)
+            out_loc = kg._output_path(ent.get("filename"), ent.get("subfolder"), ent.get("type"))
+            if out_loc and out_loc.is_file() and out_loc not in candidates:
+                candidates.append(out_loc)
+            best_meta = None
+            for cand in candidates:
+                try:
+                    m = kg.parse_image_metadata(cand)
+                except Exception:
+                    continue
+                if m.get("has_meta"):
+                    best_meta = m
+                    if m.get("prompt") and m.get("params"):
+                        break
+            if best_meta is None:
+                return web.json_response({"ok": True, "found": False, "message": "未找到元数据，请自行添加"}, headers={"Cache-Control": "no-store"})
+            if best_meta.get("prompt"):
+                hit_row["prompt"] = best_meta["prompt"]
+            if best_meta.get("negative"):
+                hit_row["negative"] = best_meta["negative"]
+            kg._apply_params_to_row(hit_row, best_meta.get("params") or {})
+            params = dict(hit_row.get("params") or {})
+            if best_meta.get("loras"):
+                clean_loras = kg._clean_lora_list(best_meta["loras"])
+                params["lora_details"] = clean_loras
+                params["loras"] = ", ".join(x["name"] for x in clean_loras)
+            hit_row["params"] = params
+            stage_keys = ("seed", "steps", "cfg", "sampler", "scheduler", "denoise")
+            patch = {k: params[k] for k in stage_keys if k in params}
+            for st in (hit_row.get("stages") or []):
+                if isinstance(st, dict):
+                    st.update(patch)
+            for e in (hit_row.get("images") or []):
+                if isinstance(e, dict) and isinstance(e.get("stage"), dict):
+                    e["stage"].update(patch)
+            for cand in candidates:
+                if cand.parent.resolve() == kg.UPLOADS.resolve() and (best_meta.get("_workflow") or best_meta.get("_api_prompt")):
+                    side_path = cand.parent / (cand.name + ".meta.json")
+                    existing = {}
+                    if side_path.is_file():
+                        try:
+                            loaded = json.loads(side_path.read_text(encoding="utf-8"))
+                            if isinstance(loaded, dict):
+                                existing = loaded
+                        except Exception:
+                            pass
+                    if best_meta.get("_workflow"):
+                        existing["workflow"] = best_meta["_workflow"]
+                    if best_meta.get("_api_prompt"):
+                        existing["prompt"] = best_meta["_api_prompt"]
+                    try:
+                        side_path.write_text(json.dumps(existing, ensure_ascii=False), encoding="utf-8")
+                    except Exception:
+                        pass
+                    break
+            if is_trash:
+                kg._write_trash(data)
+            else:
+                kg._write(data)
+            return web.json_response({
+                "ok": True,
+                "found": True,
+                "meta": _meta_public(best_meta),
+                "detail": _detail_payload(hit_row, is_trash),
+            }, headers={"Cache-Control": "no-store"})
+    return web.json_response({"error": "not_found"}, status=404)
+
+
+async def api_purge(request):
+    try:
+        body = await request.json()
+    except Exception:
+        return web.json_response({"error": "bad_request"}, status=400)
+    item_id = str(body.get("id") or "")
+    del_output = body.get("delete_output", True) is not False
+    with kg._save_lock:
+        data = kg._read()
+        tdata = kg._read_trash()
+        removed_rows = [r for r in data.get("items", []) if r.get("id") == item_id]
+        removed_rows += [r for r in tdata.get("items", []) if r.get("id") == item_id and r not in removed_rows]
+        if not removed_rows:
+            return web.json_response({"error": "not_found"}, status=404)
+        keep_main = [r for r in data.get("items", []) if r.get("id") != item_id]
+        keep_trash = [r for r in tdata.get("items", []) if r.get("id") != item_id]
+        data["items"] = keep_main
+        tdata["items"] = keep_trash
+        keep_all = keep_main + keep_trash
+        kg._write(data)
+        kg._write_trash(tdata)
+        shared_stored = set()
+        shared_thumbs = set()
+        for r in keep_all:
+            for ent in kg._row_images(r):
+                if ent.get("stored"):
+                    shared_stored.add(str(ent["stored"]))
+                if ent.get("thumb"):
+                    shared_thumbs.add(str(ent["thumb"]))
+            if r.get("stored"):
+                shared_stored.add(str(r["stored"]))
+            if r.get("thumb"):
+                shared_thumbs.add(str(r["thumb"]))
+        files_to_del = set()
+        thumbs_to_del = set()
+        for row in removed_rows:
+            if row.get("stored"):
+                files_to_del.add(str(row["stored"]))
+            if row.get("thumb"):
+                thumbs_to_del.add(str(row["thumb"]))
+            for ent in kg._row_images(row):
+                if ent.get("stored"):
+                    files_to_del.add(str(ent["stored"]))
+                if ent.get("thumb"):
+                    thumbs_to_del.add(str(ent["thumb"]))
+        files_deleted = 0
+        for name in files_to_del - shared_stored:
+            target = (kg.UPLOADS / name).resolve()
+            if target.is_relative_to(kg.UPLOADS.resolve()) and target.is_file():
+                try:
+                    target.unlink()
+                    files_deleted += 1
+                    side = target.parent / (target.name + ".meta.json")
+                    if side.is_file():
+                        side.unlink()
+                except OSError:
+                    pass
+        for name in thumbs_to_del - shared_thumbs:
+            target = (kg.THUMBS / name).resolve()
+            if target.is_relative_to(kg.THUMBS.resolve()) and target.is_file():
+                try:
+                    target.unlink()
+                    files_deleted += 1
+                except OSError:
+                    pass
+        output_deleted = _delete_output_originals(removed_rows, keep_all) if del_output else 0
+        for row in removed_rows:
+            _clean_quarantine_dir(row.get("id"))
+        return web.json_response({
+            "ok": True,
+            "purged": len(removed_rows),
+            "files_deleted": files_deleted,
+            "output_deleted": output_deleted,
+            "delete_output": del_output,
+        }, headers={"Cache-Control": "no-store"})
+
+
+async def api_open_dir(request):
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    key = str((body or {}).get("target") or "root")
+    mapping = {
+        "root": kg.ROOT,
+        "uploads": kg.UPLOADS,
+        "thumbs": kg.THUMBS,
+        "trash_bin": kg.TRASH_BIN,
+    }
+    target = mapping.get(key)
+    if target is None:
+        return web.json_response({"ok": False, "error": "unknown_dir"}, status=400)
+    try:
+        target = Path(target).resolve()
+        target.mkdir(parents=True, exist_ok=True)
+        if os.name == "nt":
+            os.startfile(str(target))
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", str(target)])
+        else:
+            subprocess.Popen(["xdg-open", str(target)])
+        return web.json_response({"ok": True, "path": str(target)})
+    except Exception as exc:
+        return web.json_response({"ok": False, "error": str(exc)[:120]}, status=500)
+
+
+routes.post("/luori/api/parse_meta")(api_parse_meta)
+routes.post("/luori/api/nsfw")(api_nsfw)
+routes.get("/luori/api/nsfw_model_status")(api_nsfw_model_status)
+routes.post("/luori/api/nsfw_model_prepare")(api_nsfw_model_prepare)
+routes.post("/luori/api/detect_nsfw")(api_detect_nsfw)
+routes.post("/luori/api/rescan")(api_rescan)
+routes.post("/luori/api/purge")(api_purge)
+routes.post("/luori/api/open_dir")(api_open_dir)

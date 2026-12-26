@@ -20,6 +20,16 @@
       <button class="navtab" data-view="staged">暂存池 <b id="cntStaged">0</b></button>
       <button class="navtab" data-view="trash">回收站 <b id="cntTrash">0</b></button>
       <button type="button" class="navtab-action" id="btnOpenOutput" title="打开 ComfyUI 的 output 输出目录（原图保存位置）">打开 output</button>
+      <span class="dir-menu-wrap">
+        <button type="button" class="navtab-action" id="btnOpenGalleryDir" title="打开落日图库数据根目录（含 gallery.json 数据与 uploads 图片副本）">打开图库目录</button>
+        <button type="button" class="navtab-action dir-arrow" id="btnGalleryDirArrow" title="选择图库的具体保存位置打开">▾</button>
+        <span class="dir-menu hidden" id="galleryDirMenu">
+          <button type="button" data-dir="root">图库根目录（gallery.json 数据）</button>
+          <button type="button" data-dir="uploads">uploads（图片原图副本）</button>
+          <button type="button" data-dir="thumbs">thumbs（缩略图）</button>
+          <button type="button" data-dir="trash_bin">trash_bin（回收站隔离的原图）</button>
+        </span>
+      </span>
     </nav>
   </div>
   <div class="top-actions">
@@ -42,6 +52,12 @@
   <input type="search" id="inpSearch" class="search-input" placeholder="搜索提示词 / 模型 / LoRA / 文件名（空格分隔多个词）">
   <label class="chk toggle-label"><input type="checkbox" id="chkStarOnly"><span class="slider"></span><span>只看星标</span></label>
   <label class="chk toggle-label"><input type="checkbox" id="chkDupOnly"><span class="slider"></span><span>只看重复词</span></label>
+  <label class="chk toggle-label" title="开启后，标记为 NSFW 的卡片与详情大图会被模糊遮挡；点卡片右下角小眼睛可临时看清这一张"><input type="checkbox" id="chkNsfwBlur"><span class="slider"></span><span>模糊 NSFW</span></label>
+  <select id="selNsfwFilter" title="按 NSFW 标记筛选显示内容">
+    <option value="">全部内容</option>
+    <option value="hide">隐藏 NSFW</option>
+    <option value="only">只看 NSFW</option>
+  </select>
   <select id="selModel"><option value="">全部模型</option></select>
   <select id="selSort">
     <option value="new">最新优先</option>
@@ -52,24 +68,37 @@
   <span class="stat-text" id="statText"></span>
 </div>
 
-<div class="batchbar" id="batchBar">
-  <label class="chk"><input type="checkbox" id="chkSelectPage"> 全选本页</label>
-  <span class="sel-count" id="selCount">已选 0 项</span>
-  <div id="batchMain" class="batch-group">
-    <button class="btn small danger-outline" data-act="trash_selected">删除选中（进回收站）</button>
-    <button class="btn small" data-act="export_selected">导出选中提示词</button>
+<div class="batch-wrap" id="batchBar">
+  <div class="batchbar" id="batchIdleBar">
+    <button type="button" class="btn small primary-outline" id="btnEnterBatch">☑ 批量选择</button>
+    <span class="batch-hint">开启后可勾选图片进行批量删除、导出、入库或恢复</span>
+    <div id="idleStaged" class="batch-group hidden">
+      <button type="button" class="btn small primary" data-act="stage_in_all">全部入库</button>
+      <button type="button" class="btn small danger-outline" data-act="clear_staged">清空暂存池（移入回收站）</button>
+    </div>
+    <div id="idleTrash" class="batch-group hidden">
+      <button type="button" class="btn small primary-outline" data-act="restore_all">全部恢复</button>
+      <button type="button" class="btn small danger" data-act="empty_trash">清空回收站（仅库内副本）</button>
+    </div>
   </div>
-  <div id="batchStaged" class="batch-group hidden">
-    <button class="btn small primary" data-act="stage_in_selected">选中项正式入库</button>
-    <button class="btn small primary-outline" data-act="stage_in_all">全部入库</button>
-    <button class="btn small danger-outline" data-act="trash_selected">删除选中（进回收站）</button>
-    <button class="btn small danger-outline" data-act="clear_staged">清空暂存池（移入回收站）</button>
-  </div>
-  <div id="batchTrash" class="batch-group hidden">
-    <button class="btn small primary-outline" data-act="restore_selected">恢复选中</button>
-    <button class="btn small" data-act="restore_all">全部恢复</button>
-    <button class="btn small danger-outline" data-act="purge_selected">彻底删除选中（仅库内副本）</button>
-    <button class="btn small danger" data-act="empty_trash">清空回收站（仅库内副本）</button>
+  <div class="batchbar batch-mode-bar hidden" id="batchActiveBar">
+    <strong class="batch-mode-title">☑ 批量选择中</strong>
+    <label class="chk"><input type="checkbox" id="chkSelectPage"> 全选本页</label>
+    <span class="sel-count" id="selCount">已选 0 项</span>
+    <div id="batchMain" class="batch-group">
+      <button type="button" class="btn small" data-act="export_selected">导出选中提示词</button>
+    </div>
+    <div id="batchStaged" class="batch-group hidden">
+      <button type="button" class="btn small primary" data-act="stage_in_selected">选中项正式入库</button>
+    </div>
+    <div id="batchTrash" class="batch-group hidden">
+      <button type="button" class="btn small primary-outline" data-act="restore_selected">恢复选中</button>
+    </div>
+    <div class="batch-del-zone">
+      <button type="button" class="btn small danger-outline batch-del-btn" data-act="trash_selected">删除选中（进回收站）</button>
+      <button type="button" class="btn small danger batch-del-btn hidden" data-act="purge_selected">彻底删除选中</button>
+      <button type="button" class="btn small" id="btnExitBatch">取消 (Esc)</button>
+    </div>
   </div>
 </div>
 
@@ -114,20 +143,26 @@
       </div>
 
       <div class="viewer" id="viewer">
-        <img id="dImg" alt="">
+        <img id="dImg" draggable="false" alt="" title="双击查看原图">
         <div class="img-missing hidden" id="imgMissing">原图文件暂时找不到（仅显示缩略图）</div>
+        <div class="viewer-blur-tip hidden" id="viewerBlurTip">NSFW 已模糊 · 点下方按钮临时查看清晰图</div>
       </div>
       <div class="img-tabs" id="imgTabs"></div>
       <div class="img-meta" id="imgMeta"></div>
 
       <div class="btn-grid">
         <button class="btn small" id="btnStar">☆ 加星标</button>
-        <button class="btn small primary" id="btnLoadWf" type="button">恢复工作流</button>
+        <button class="btn small primary" id="btnLoadWf" type="button">工作流恢复至ComfyUI</button>
         <button class="btn small" id="btnCopyPos">复制正面词</button>
         <button class="btn small" id="btnCopyNeg">复制负面词</button>
         <button class="btn small" id="btnToNode" type="button">在画布新建提示词节点</button>
         <button class="btn small" id="btnOpenFolder">打开所在文件夹</button>
-        <a class="btn small link-btn span2" id="btnDownload" target="_blank" rel="noopener">新窗口看原图</a>
+        <button class="btn small" id="btnDownload" type="button" title="在页内弹出大图查看原图（双击左侧大图也可以）">查看原图</button>
+        <button class="btn small" id="btnToggleNsfw" type="button">标记 NSFW</button>
+        <button class="btn small primary-outline" id="btnDetectNsfw" type="button" title="用本地 AI 图像模型直接看图片内容判断是否 NSFW（无需提示词；首次使用若无本地模型会自动下载约328MB识别模型）">AI 识别 NSFW</button>
+        <button class="btn small primary-outline" id="btnRescanMeta" type="button" title="重新读取原图内的工作流、提示词、模型、LoRA、采样参数并自动录入">↻ 重新扫描元数据</button>
+        <button class="btn small span2 unblur-btn hidden" id="btnDetailUnblur" type="button">临时查看清晰原图（刷新或切换后恢复模糊）</button>
+        <button class="btn small span2 danger-solid" id="btnPurgeDetail" type="button" title="彻底删除这张卡的所有数据、库内副本和缩略图，可选择一并永久删除 output 原图">彻底删除此图（整条链路不可恢复）</button>
       </div>
 
       <div class="badge-view" id="badgeViewBar">
@@ -193,6 +228,19 @@
       <input type="checkbox" id="sAutoCollect">
       <span>后端自动收图（每次出图完成后自动入库，不需要存档节点，浏览器关着也收）</span>
     </label>
+    <label class="row-line">
+      <input type="checkbox" id="sAutoNsfwDetect">
+      <span>自动识别 NSFW（开启后拖图上传自动勾选 NSFW、自动收图后台补标；首次若无本地模型会自动下载约328MB识别模型）</span>
+    </label>
+      <div class="row-line">
+        <span>NSFW 判定阈值（0.5~0.99，越高越严格、越低越容易判为擦边，默认 0.9）：</span>
+        <input type="number" id="sNsfwThreshold" min="0.5" max="0.99" step="0.05" style="width:90px">
+      </div>
+      <div class="row-line">
+        <span id="nsfwModelStateText" style="color:#bdb0d6;font-size:12px">AI 识别模型：检测中…</span>
+        <span id="nsfwModelReadyTag" class="nsfw-ready-tag hidden">✓ 模型已就位</span>
+        <button type="button" class="btn small" id="btnPrepareNsfwModel" title="提前下载 AI 识别模型（约 328MB），下载时右下角会显示进度条">下载 / 检查识别模型</button>
+      </div>
     <div class="row-line">默认模式：
       <select id="sMode">
         <option value="auto">自动入正式库</option>
@@ -219,6 +267,10 @@
       <input type="checkbox" id="sDeleteOutput">
       <span>删图时同时清理 output 里的原图。<b class="warn-text">开启后：若进回收站，output 原图会被移到回收站隔离区（恢复时搬回、清空回收站才真删）；若不进回收站，将直接永久删除 output 原图。</b></span>
     </label>
+    <div class="row-line">
+      <span style="flex-shrink:0">手动添加默认角标：</span>
+      <input type="text" id="sManualBadge" maxlength="16" placeholder="留空不指定；填 K2 则手动添加识别不出模型的图默认标 K2" style="flex:1;background:#100c16;color:#ece8f4;border:1px solid #3b3052;border-radius:7px;padding:6px 8px;outline:none">
+    </div>
     <div class="modal-foot">
       <button class="btn" data-close="modalSettings">取消</button>
       <button class="btn primary" id="btnSaveSettings">保存设置</button>
@@ -227,19 +279,99 @@
 </div>
 
 <div class="modal-mask hidden" id="modalManual">
-  <div class="modal">
-    <div class="modal-title">手动添加一张图到正式库 <button class="btn small modal-x" data-close="modalManual">✕</button></div>
-    <div class="row-line"><input type="file" id="mFile" accept="image/*"></div>
-    <textarea id="mPrompt" class="prompt-box" rows="6" placeholder="填写这张图的提示词（必填）"></textarea>
-    <div class="row-line">
-      <span style="flex-shrink:0">模型角标：</span>
-      <input type="text" id="mBadge" list="badgeList" maxlength="12" placeholder="留空自动识别；可下拉选或直接填 K2 / MI" style="flex:1;background:#100c16;color:#ece8f4;border:1px solid #3b3052;border-radius:7px;padding:6px 8px;outline:none">
+  <div class="modal m-modal">
+    <div class="modal-title"><span>手动添加到正式库（拖拽图片自动识别元数据）</span> <button class="btn small modal-x" type="button" data-close="modalManual">✕</button></div>
+    <div class="q-wrap hidden" id="mQueueBar">
+      <div class="q-head">待处理队列：第 <b id="mQCur">1</b> / <b id="mQTotal">1</b> 张（逐张确认后点「存入并下一张」）</div>
+      <div class="q-strip" id="mQList"></div>
+    </div>
+    <div class="m-dropzone" id="mDropZone">
+      <div class="m-dz-icon">⬇</div>
+      <div class="m-dz-main">把图片拖拽到这里松手</div>
+      <div class="m-dz-sub">支持一次拖入多张图片，依次识别、编辑、存入（也可以直接拖进图库网页任意位置）</div>
+    </div>
+    <div class="m-current hidden" id="mCurrentWrap">
+      <img id="mPreviewImg" draggable="false" alt="">
+      <div class="m-cur-info">
+        <div class="m-cur-name" id="mCurName"></div>
+        <div class="m-cur-size" id="mCurSize"></div>
+        <div class="m-tip" id="mMetaTip"></div>
+        <label class="row-line m-nsfw-line">
+          <input type="checkbox" id="mNsfw">
+          <span>标记为 NSFW（开启「模糊 NSFW」后打码）</span>
+        </label>
+        <div class="m-ai-nsfw-row">
+          <button type="button" class="btn mini" id="btnManualAiNsfw" title="用本地 AI 图像模型识别当前图片是否为 NSFW（无需提示词）">AI 识别 NSFW</button>
+          <span class="m-ai-nsfw-tip" id="mAiNsfwTip"></span>
+        </div>
+      </div>
+    </div>
+    <div class="m-form hidden" id="mFormWrap">
+      <div class="m-label">正面提示词（自动识别填入，可改；无元数据可留空直接存）</div>
+      <textarea id="mPrompt" class="prompt-box" rows="4" placeholder="无元数据时可手动填写，也可以直接留空存入"></textarea>
+      <div class="m-label">负面提示词</div>
+      <textarea id="mNeg" class="prompt-box" rows="2" placeholder="自动识别填入，可手改"></textarea>
+      <div class="m-param-grid">
+        <label>模型<input type="text" id="mModel" placeholder="模型文件名或纯名字"></label>
+        <label>尺寸<input type="text" id="mSize" placeholder="如 1024x1024"></label>
+        <label>Seed<input type="text" id="mSeed"></label>
+        <label>Steps<input type="text" id="mSteps"></label>
+        <label>CFG<input type="text" id="mCfg"></label>
+        <label>采样器<input type="text" id="mSampler"></label>
+        <label>调度器<input type="text" id="mScheduler"></label>
+        <label>Denoise<input type="text" id="mDenoise"></label>
+      </div>
+      <div class="m-label">LoRA（每行一条：名称 | 模型权重 | CLIP权重，如 detail.safetensors | 0.8 | 0.8）</div>
+      <textarea id="mLoras" class="prompt-box" rows="2" placeholder="无则留空；可手补或从元数据自动带入"></textarea>
+      <div class="m-badge-box">
+        <div class="m-badge-head">
+          <span>模型角标：</span>
+          <input type="text" id="mBadge" maxlength="16" placeholder="留空按模型自动识别；识别不出可点下方按钮手动定">
+          <span class="m-badge-hint" id="mBadgeHint">网图分不清 K2 / MI 时点这里指定</span>
+        </div>
+        <div class="badge-chips m-badge-chips" id="mBadgeChips"></div>
+      </div>
     </div>
     <div class="modal-foot">
-      <button class="btn" data-close="modalManual">取消</button>
-      <button class="btn primary" id="btnDoManual">上传并存入</button>
+      <button class="btn" type="button" id="btnMSkip">跳过这张</button>
+      <button class="btn" type="button" data-close="modalManual">关闭</button>
+      <button class="btn primary" type="button" id="btnDoManual">存入</button>
     </div>
   </div>
+</div>
+
+<div class="drop-overlay hidden" id="dropOverlay">
+  <div class="drop-overlay-box">
+    <div class="drop-overlay-big">松开鼠标，把图片加入落日图库</div>
+    <div class="drop-overlay-sub">支持 1 张或多张图片，自动读取图内工作流与提示词后逐张确认存入</div>
+  </div>
+</div>
+
+<div class="ctx-menu hidden" id="cardCtxMenu"></div>
+
+<div class="lightbox-mask hidden" id="lightbox">
+  <div class="lb-topbar">
+    <span class="lb-title" id="lbTitle">查看原图</span>
+    <div class="lb-actions">
+      <button type="button" class="btn small" id="lbFitBtn">适应窗口</button>
+      <button type="button" class="btn small" id="lbOrigBtn">1:1 原尺寸</button>
+      <a class="btn small link-btn" id="lbNewTab" href="#" target="_blank" rel="noopener">新窗口打开</a>
+      <button type="button" class="btn small" id="lbCloseBtn">关闭 Esc</button>
+    </div>
+  </div>
+  <div class="lb-stage" id="lbStage">
+    <img id="lbImg" draggable="false" alt="" title="滚轮缩放，1:1 模式下可拖动滚动条查看细节">
+    <div class="lb-blur-tip hidden" id="lbBlurTip"><button type="button" class="btn" id="lbUnblurBtn">NSFW 已模糊 · 点击临时查看清晰原图</button></div>
+  </div>
+  <button type="button" class="lb-nav lb-prev hidden" id="lbPrev">‹</button>
+  <button type="button" class="lb-nav lb-next hidden" id="lbNext">›</button>
+  <div class="lb-foot" id="lbFoot"></div>
+</div>
+
+<div class="nsfw-dl-panel hidden" id="nsfwDlPanel" title="AI 识别模型下载与加载进度（后台黑框同步打印）">
+  <div class="nsfw-dl-head"><span id="nsfwDlTitle">AI 识别模型下载中</span><span id="nsfwDlPct">0%</span></div>
+  <div class="nsfw-dl-track"><div class="nsfw-dl-bar" id="nsfwDlBar"></div></div>
+  <div class="nsfw-dl-sub" id="nsfwDlSub"></div>
 </div>
 
 <div class="toast" id="toast"></div>

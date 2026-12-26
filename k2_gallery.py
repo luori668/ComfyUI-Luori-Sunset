@@ -1,4 +1,5 @@
 import asyncio
+import io
 import json
 import os
 import re
@@ -7,7 +8,9 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
@@ -39,6 +42,10 @@ _DEFAULT_SETTINGS = {
     "include_preview": False,
     "use_trash": True,
     "delete_output": False,
+    "nsfw_blur": False,
+    "manual_default_badge": "",
+    "auto_nsfw_detect": True,
+    "nsfw_score_threshold": 0.9,
 }
 
 
@@ -59,6 +66,13 @@ def get_settings():
     s["include_preview"] = bool(s["include_preview"])
     s["use_trash"] = bool(s["use_trash"])
     s["delete_output"] = bool(s["delete_output"])
+    s["nsfw_blur"] = bool(s["nsfw_blur"])
+    s["manual_default_badge"] = re.sub(r"\s+", "", str(s.get("manual_default_badge") or ""))[:16]
+    s["auto_nsfw_detect"] = bool(s["auto_nsfw_detect"])
+    try:
+        s["nsfw_score_threshold"] = min(0.99, max(0.5, float(s["nsfw_score_threshold"])))
+    except Exception:
+        s["nsfw_score_threshold"] = 0.9
     try:
         s["limit"] = max(0, int(s["limit"]))
     except Exception:
@@ -977,37 +991,909 @@ def add_item(prompt, seed="", source="", rarity="", prompt_id="", require_image=
         items.append(row)
         data["items"] = items
         _write(data)
+        if get_settings()["auto_nsfw_detect"]:
+            _schedule_auto_nsfw(row["id"])
         return _public(row)
 
 
+_NSFW_MODEL_SUBPATH = ("nsfw_detector", "vit-base-nsfw-detector")
+_NSFW_REPO = "AdamCodd/vit-base-nsfw-detector"
+_NSFW_FILES = (
+    ("config.json", 100),
+    ("preprocessor_config.json", 50),
+    ("model.safetensors", 50 * 1024 * 1024),
+)
+_NSFW_EXPECT_SIZE = {
+    "config.json": 715,
+    "preprocessor_config.json": 232,
+    "model.safetensors": 344391328,
+}
+_NSFW_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="luori_nsfw_ai")
+_NSFW_LOCK = threading.Lock()
+_NSFW_STATE = {
+    "downloading": False,
+    "loading": False,
+    "error": "",
+    "source": "",
+    "file": "",
+    "file_done": 0,
+    "file_total": 0,
+    "total_done": 0,
+    "total_bytes": 0,
+    "percent": 0.0,
+    "speed_bps": 0.0,
+    "stage": "",
+    "done_at": 0.0,
+}
+_NSFW_CACHE = {"proc": None, "model": None, "device": None, "torch": None}
+
+
+def _nsfw_model_dir():
+    root = getattr(folder_paths, "models_dir", "") or str(Path(folder_paths.get_output_directory()).resolve().parent / "models")
+    return Path(root).joinpath(*_NSFW_MODEL_SUBPATH)
+
+
+def _nsfw_files_ready(mdir=None):
+    d = mdir or _nsfw_model_dir()
+    for name, min_sz in _NSFW_FILES:
+        fp = d / name
+        try:
+            if not fp.is_file() or fp.stat().st_size < min_sz:
+                return False
+        except OSError:
+            return False
+    return True
+
+
+def _nsfw_present_bytes(d=None):
+    d = d or _nsfw_model_dir()
+    total = 0
+    for name, min_sz in _NSFW_FILES:
+        fp = d / name
+        try:
+            if fp.is_file() and fp.stat().st_size >= min_sz:
+                total += min(fp.stat().st_size, _NSFW_EXPECT_SIZE.get(name, min_sz))
+        except OSError:
+            pass
+    return total
+
+
+def nsfw_model_info():
+    with _NSFW_LOCK:
+        st = dict(_NSFW_STATE)
+    s = get_settings()
+    return {
+        "installed": _nsfw_files_ready(),
+        "downloading": bool(st["downloading"]),
+        "loading": bool(st["loading"]),
+        "error": st["error"],
+        "model_dir": str(_nsfw_model_dir()),
+        "auto_nsfw_detect": bool(s["auto_nsfw_detect"]),
+        "threshold": s["nsfw_score_threshold"],
+        "source": st.get("source") or "",
+        "file": st.get("file") or "",
+        "file_done": int(st.get("file_done") or 0),
+        "file_total": int(st.get("file_total") or 0),
+        "total_done": int(st.get("total_done") or 0),
+        "total_bytes": int(st.get("total_bytes") or 0),
+        "percent": float(st.get("percent") or 0),
+        "speed_bps": float(st.get("speed_bps") or 0),
+        "stage": st.get("stage") or "",
+        "done_at": float(st.get("done_at") or 0.0),
+    }
+
+
+def _set_nsfw_state(**kw):
+    with _NSFW_LOCK:
+        _NSFW_STATE.update(kw)
+
+
+def _nsfw_source_label(base):
+    if "hf-mirror.com" in base:
+        return "hf-mirror 国内镜像"
+    if "huggingface.co" in base:
+        return "HuggingFace 官方"
+    return base
+
+
+def _download_nsfw_file(url, dest, source_label="", total_all=0, base_done=0):
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 LuoriSunsetGallery"})
+    part = dest.with_name(dest.name + ".part")
+    min_sz = dict(_NSFW_FILES)[dest.name]
+    expected_sz = _NSFW_EXPECT_SIZE.get(dest.name, min_sz)
+    _set_nsfw_state(file=dest.name, file_done=0, file_total=expected_sz, source=source_label, total_done=base_done, total_bytes=total_all)
+    print("[Luori图库] 开始下载文件 %s（来源：%s）" % (dest.name, source_label or url), flush=True)
+    try:
+        with urllib.request.urlopen(req, timeout=90) as resp, open(part, "wb") as out:
+            try:
+                cl = int(resp.headers.get("Content-Length") or 0)
+            except Exception:
+                cl = 0
+            file_total = cl or expected_sz
+            done = 0
+            t0 = time.time()
+            last_ui = -10.0
+            last_log = -10.0
+            while True:
+                chunk = resp.read(1024 * 256)
+                if not chunk:
+                    break
+                out.write(chunk)
+                done += len(chunk)
+                now = time.time() - t0
+                spd = done / max(now, 0.001)
+                overall = min(99.9, (base_done + done) * 100.0 / total_all) if total_all > 0 else 0.0
+                if now - last_ui >= 0.25:
+                    last_ui = now
+                    _set_nsfw_state(
+                        file_done=done,
+                        file_total=file_total,
+                        total_done=base_done + done,
+                        total_bytes=total_all,
+                        percent=round(overall, 1),
+                        speed_bps=round(spd, 1),
+                    )
+                if now - last_log >= 1.5:
+                    last_log = now
+                    pct = min(100.0, done * 100.0 / max(1, file_total))
+                    print("[Luori图库] NSFW 模型下载 %s：%.1f / %.1f MB（%.1f%%），速度 %.2f MB/s，总进度 %.1f%%" % (
+                        dest.name, done / 1048576.0, file_total / 1048576.0, pct, spd / 1048576.0, overall,
+                    ), flush=True)
+        if part.stat().st_size < min_sz:
+            raise RuntimeError("downloaded file too small")
+        final_sz = part.stat().st_size
+        os.replace(part, dest)
+        elapsed = max(0.1, time.time() - t0)
+        new_base = base_done + final_sz
+        overall_done = min(100.0, new_base * 100.0 / total_all) if total_all > 0 else 100.0
+        _set_nsfw_state(file_done=final_sz, file_total=max(file_total, final_sz), total_done=new_base, percent=round(overall_done, 1))
+        print("[Luori图库] 文件 %s 下载完成（%.1f MB，耗时 %.1f 秒）" % (dest.name, final_sz / 1048576.0, elapsed), flush=True)
+        return True
+    except Exception as exc:
+        print("[Luori图库] 文件 %s 下载失败：%s" % (dest.name, str(exc)[:120]), flush=True)
+        try:
+            if part.is_file():
+                part.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _ensure_nsfw_files_sync():
+    if _nsfw_files_ready():
+        return
+    d = _nsfw_model_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    bases = []
+    env_ep = str(os.environ.get("HF_ENDPOINT") or "").strip().rstrip("/")
+    if env_ep:
+        bases.append(env_ep)
+    bases.extend(["https://hf-mirror.com", "https://huggingface.co"])
+    total_all = sum(_NSFW_EXPECT_SIZE.get(n, m) for n, m in _NSFW_FILES)
+    last_err = ""
+    _set_nsfw_state(downloading=True, error="", total_bytes=total_all, total_done=_nsfw_present_bytes(d), stage="download")
+    print("[Luori图库] 本地未检测到 NSFW 识别模型，开始自动下载（约 328MB）到 " + str(d), flush=True)
+    try:
+        for base in bases:
+            label = _nsfw_source_label(base)
+            print("[Luori图库] 尝试下载源：" + label + "（" + base + "）", flush=True)
+            _set_nsfw_state(source=label)
+            try:
+                for name, _min_sz in _NSFW_FILES:
+                    dest = d / name
+                    if dest.is_file() and dest.stat().st_size >= _min_sz:
+                        continue
+                    url = "%s/%s/resolve/main/%s" % (base, _NSFW_REPO, name)
+                    _download_nsfw_file(url, dest, label, total_all, _nsfw_present_bytes(d))
+                if _nsfw_files_ready(d):
+                    _set_nsfw_state(percent=100.0, total_done=total_all, stage="downloaded", done_at=time.time(), error="")
+                    print("[Luori图库] NSFW 识别模型下载完成，正在加载模型…", flush=True)
+                    return
+                last_err = "下载完成后文件校验未通过"
+            except Exception as exc:
+                last_err = str(exc)[:160]
+                print("[Luori图库] 当前下载源不可用：" + label + "（" + last_err + "），自动切换下一个源…", flush=True)
+        _set_nsfw_state(error=last_err or "模型下载失败", stage="error")
+        raise RuntimeError("NSFW 识别模型自动下载失败（" + (last_err or "网络不可达") + "）。可手动把模型文件放到 " + str(d))
+    finally:
+        _set_nsfw_state(downloading=False)
+
+
+async def prepare_nsfw_model_async():
+    loop = asyncio.get_running_loop()
+    await loop.run_in_executor(_NSFW_EXECUTOR, _ensure_nsfw_files_sync)
+    return {"installed": _nsfw_files_ready()}
+
+
+def _get_nsfw_model_sync():
+    if _NSFW_CACHE["model"] is not None:
+        return _NSFW_CACHE["proc"], _NSFW_CACHE["model"], _NSFW_CACHE["device"], _NSFW_CACHE["torch"]
+    _set_nsfw_state(loading=True, error="", stage="loading")
+    try:
+        import torch
+        from transformers import AutoImageProcessor, AutoModelForImageClassification
+        d = str(_nsfw_model_dir())
+        proc = AutoImageProcessor.from_pretrained(d, local_files_only=True, use_fast=False)
+        model = AutoModelForImageClassification.from_pretrained(d, local_files_only=True)
+        dev = "cuda" if torch.cuda.is_available() else "cpu"
+        try:
+            model.to(dev)
+        except Exception:
+            dev = "cpu"
+            model.to(dev)
+        model.eval()
+        _NSFW_CACHE.update({"proc": proc, "model": model, "device": dev, "torch": torch})
+        return proc, model, dev, torch
+    finally:
+        _set_nsfw_state(loading=False, stage=("ready" if _NSFW_CACHE["model"] is not None else "idle"))
+
+
+def _detect_nsfw_sync(image_source, only_local=False):
+    if only_local and not _nsfw_files_ready():
+        return None
+    _ensure_nsfw_files_sync()
+    proc, model, dev, torch = _get_nsfw_model_sync()
+    if isinstance(image_source, (str, Path)):
+        im = Image.open(image_source)
+    elif isinstance(image_source, (bytes, bytearray)):
+        im = Image.open(io.BytesIO(image_source))
+    else:
+        im = image_source
+    try:
+        rgb = im.convert("RGB")
+    finally:
+        try:
+            im.close()
+        except Exception:
+            pass
+    inputs = proc(images=rgb, return_tensors="pt")
+    inputs = {k: v.to(dev) for k, v in inputs.items()}
+    with torch.no_grad():
+        logits = model(**inputs).logits
+    probs = torch.softmax(logits, dim=-1)[0].detach().cpu().tolist()
+    id2label = getattr(model.config, "id2label", None) or {0: "sfw", 1: "nsfw"}
+    labels = {int(k): str(v).lower() for k, v in id2label.items()}
+    nsfw_idx = next((i for i, l in labels.items() if l == "nsfw"), 1 if len(probs) > 1 else 0)
+    score = float(probs[nsfw_idx]) if 0 <= nsfw_idx < len(probs) else 0.0
+    th = float(get_settings()["nsfw_score_threshold"])
+    return {"nsfw": score >= th, "score": round(score, 4), "threshold": th}
+
+
+async def detect_nsfw_async(image_source, only_local=False):
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(_NSFW_EXECUTOR, _detect_nsfw_sync, image_source, only_local)
+
+
+def _row_nsfw_probe_path(row):
+    imgs = _row_images(row)
+    for entry in imgs[:1]:
+        p = _locate_image(row, entry)
+        if p and Path(p).is_file():
+            return Path(p)
+    tname = row.get("thumb") or ""
+    if tname:
+        tp = THUMBS / str(tname)
+        if tp.is_file():
+            return tp
+    stored = row.get("stored") or ""
+    if stored:
+        sp = UPLOADS / str(stored)
+        if sp.is_file():
+            return sp
+    return None
+
+
+def _auto_nsfw_worker(item_id, only_local=True):
+    with _save_lock:
+        data = _read()
+        row = next((r for r in data.get("items", []) if r.get("id") == item_id), None)
+    if not row:
+        return
+    probe = _row_nsfw_probe_path(row)
+    if not probe:
+        return
+    try:
+        res = _detect_nsfw_sync(str(probe), only_local=only_local)
+    except Exception:
+        return
+    if not res:
+        return
+    with _save_lock:
+        data2 = _read()
+        for r2 in data2.get("items", []):
+            if r2.get("id") == item_id:
+                r2["nsfw"] = bool(res["nsfw"])
+                r2["nsfw_score"] = res["score"]
+                _write(data2)
+                break
+
+
+def _schedule_auto_nsfw(item_id):
+    try:
+        _NSFW_EXECUTOR.submit(_auto_nsfw_worker, item_id, True)
+    except Exception:
+        pass
+
+
 def _clean_badge(value):
-    return re.sub(r"\s+", "", str(value or ""))[:12]
+    return re.sub(r"\s+", "", str(value or ""))[:16]
+
+
+def _coerce_json(v):
+    if isinstance(v, dict):
+        return v
+    if isinstance(v, (bytes, bytearray)):
+        v = v.decode("utf-8", "replace")
+    if isinstance(v, str) and v.strip():
+        try:
+            obj = json.loads(v)
+            return obj if isinstance(obj, dict) else None
+        except Exception:
+            return None
+    return None
+
+
+def _num_val(v, integer=False):
+    if v is None or isinstance(v, bool) or str(v).strip() == "":
+        return None
+    try:
+        f = float(str(v).strip())
+    except Exception:
+        return None
+    return int(round(f)) if integer else round(f, 6)
+
+
+def _link_value(graph, val, depth=0):
+    if depth > 6 or not (isinstance(val, (list, tuple)) and len(val) == 2):
+        return val
+    spec = graph.get(str(val[0]))
+    ins = spec.get("inputs") if isinstance(spec, dict) else None
+    if not isinstance(ins, dict):
+        return val
+    ct = str(spec.get("class_type") or "")
+    if "Primitive" in ct or ct in ("Int", "Float", "String", "easy int", "easy float"):
+        for k in ("value", "int", "float"):
+            if k in ins:
+                return _link_value(graph, ins.get(k), depth + 1)
+    return val
+
+
+def _lora_from_tags(text):
+    out = []
+    for m in re.finditer(r"<lora:([^:<>\n]+)(?::([^:<>\n]+))?(?::([^:<>\n]+))?>", str(text or "")):
+        nm = m.group(1).strip()
+        if not nm:
+            continue
+        sm = _num_val(m.group(2))
+        sc = _num_val(m.group(3)) if m.group(3) is not None else sm
+        out.append({"name": nm, "model_strength": 1.0 if sm is None else sm, "clip_strength": 1.0 if sc is None else sc})
+    return out
+
+
+def _parse_comfy_graph(graph):
+    res = {"prompt": "", "negative": "", "params": {}, "loras": []}
+    if not isinstance(graph, dict) or not graph:
+        return res
+    samplers = []
+    for nid, spec in graph.items():
+        if not isinstance(spec, dict):
+            continue
+        ct = str(spec.get("class_type") or "")
+        ins = spec.get("inputs") or {}
+        if "KSampler" in ct or ("positive" in ins and "model" in ins and ("steps" in ins or "cfg" in ins)):
+            try:
+                key = (0, int(nid))
+            except Exception:
+                key = (1, str(nid))
+            samplers.append((key, nid, ins))
+    samplers.sort(key=lambda x: x[0])
+    pos_seeds, neg_seeds = [], []
+    for spec in graph.values():
+        ins = spec.get("inputs") if isinstance(spec, dict) else None
+        if not isinstance(ins, dict):
+            continue
+        if isinstance(ins.get("positive"), (list, tuple)):
+            pos_seeds.append(ins["positive"])
+        if isinstance(ins.get("negative"), (list, tuple)):
+            neg_seeds.append(ins["negative"])
+    if pos_seeds or neg_seeds:
+        pos_ids = _upstream(graph, [str(v[0]) for v in pos_seeds if len(v) == 2])
+        neg_ids = _upstream(graph, [str(v[0]) for v in neg_seeds if len(v) == 2])
+        pos_list = _cond_texts(graph, pos_seeds, neg_ids - pos_ids)
+        neg_list = _cond_texts(graph, neg_seeds, (pos_ids - neg_ids) | ({str(v[0]) for v in pos_seeds} - {str(v[0]) for v in neg_seeds}))
+    else:
+        pos_list, neg_list = [], []
+    if not pos_list:
+        for nid, spec in sorted(graph.items(), key=lambda kv: str(kv[0])):
+            if not isinstance(spec, dict):
+                continue
+            ct = str(spec.get("class_type") or "")
+            if "TextEncode" not in ct and "Text" not in ct:
+                continue
+            ins = spec.get("inputs") or {}
+            s = _as_text(ins.get("text")) or _as_text(ins.get("value"))
+            meta_t = str(spec.get("_meta", {}).get("title") or "").lower() if isinstance(spec.get("_meta"), dict) else ""
+            if not s:
+                continue
+            if "neg" in meta_t or "负面" in meta_t:
+                if s not in neg_list:
+                    neg_list.append(s)
+            elif s not in pos_list:
+                pos_list.append(s)
+    res["prompt"] = "\n".join(pos_list[:8]).strip()
+    res["negative"] = "\n".join(neg_list[:8]).strip()
+
+    params = {}
+    model_name = ""
+    loras_rev = []
+    if samplers:
+        ins = samplers[0][2]
+        v = _link_value(graph, ins.get("seed", ins.get("noise_seed")))
+        sv = _num_val(v, integer=True)
+        if sv is not None:
+            params["seed"] = sv
+        for k_src, k_dst, is_int in (("steps", "steps", True), ("cfg", "cfg", False), ("sampler_name", "sampler", False), ("scheduler", "scheduler", False), ("denoise", "denoise", False)):
+            if k_src not in ins:
+                continue
+            raw = _link_value(graph, ins.get(k_src))
+            if k_dst in ("sampler", "scheduler"):
+                sval = str(raw or "").strip()
+                if sval:
+                    params[k_dst] = sval
+            else:
+                nval = _num_val(raw, integer=is_int)
+                if nval is not None:
+                    params[k_dst] = nval
+        cur = ins.get("model")
+        seen_m = set()
+        while isinstance(cur, (list, tuple)) and len(cur) == 2 and cur[0] not in seen_m:
+            seen_m.add(cur[0])
+            lspec = graph.get(str(cur[0])) or {}
+            lins = lspec.get("inputs") or {}
+            ln = lins.get("lora_name")
+            if isinstance(ln, str) and ln.strip():
+                sm = _num_val(lins.get("strength_model"))
+                sc = _num_val(lins.get("strength_clip"))
+                loras_rev.append({"name": ln.strip(), "model_strength": 1.0 if sm is None else sm, "clip_strength": (1.0 if sm is None else sm) if sc is None else sc})
+            for mk in ("unet_name", "ckpt_name", "model_name"):
+                mv = lins.get(mk)
+                if isinstance(mv, str) and mv.strip():
+                    model_name = mv.strip()
+            nxt = lins.get("model")
+            if nxt is None:
+                break
+            cur = nxt
+        cur_lat = ins.get("latent_image")
+        seen_l = set()
+        while isinstance(cur_lat, (list, tuple)) and len(cur_lat) == 2 and cur_lat[0] not in seen_l:
+            seen_l.add(cur_lat[0])
+            lspec = graph.get(str(cur_lat[0])) or {}
+            lins = lspec.get("inputs") or {}
+            lw = _num_val(_link_value(graph, lins.get("width")), integer=True)
+            lh = _num_val(_link_value(graph, lins.get("height")), integer=True)
+            if lw and lh:
+                params["size"] = "%dx%d" % (lw, lh)
+                break
+            cur_lat = lins.get("samples") or lins.get("latent") or lins.get("latent_image")
+    if not model_name:
+        for spec in graph.values():
+            if not isinstance(spec, dict):
+                continue
+            lins = spec.get("inputs") or {}
+            for mk in ("unet_name", "ckpt_name"):
+                mv = lins.get(mk)
+                if isinstance(mv, str) and mv.strip():
+                    model_name = mv.strip()
+                    break
+            if model_name:
+                break
+    if model_name:
+        params["model"] = model_name
+    loras = list(reversed(loras_rev))[:32]
+    if not loras and res["prompt"]:
+        loras = _lora_from_tags(res["prompt"])[:32]
+    res["params"] = params
+    res["loras"] = loras
+    return res
+
+
+def _parse_ui_workflow(wf):
+    res = {"prompt": "", "negative": "", "params": {}, "loras": []}
+    nodes = wf.get("nodes") if isinstance(wf, dict) else None
+    if not isinstance(nodes, list) or not nodes:
+        return res
+    by_id = {}
+    for n in nodes:
+        if isinstance(n, dict) and n.get("id") is not None:
+            by_id[str(n["id"])] = n
+    link_map = {}
+    for lk in wf.get("links") or []:
+        if isinstance(lk, (list, tuple)) and len(lk) >= 5:
+            link_map[lk[0]] = (str(lk[1]), lk[2], str(lk[3]), lk[4])
+        elif isinstance(lk, dict) and lk.get("id") is not None:
+            link_map[lk["id"]] = (str(lk.get("origin_id")), lk.get("origin_slot"), str(lk.get("target_id")), lk.get("target_slot"))
+
+    def upstream_nodes(start_nid):
+        found = []
+        seen = set()
+        q = [str(start_nid)]
+        while q:
+            cur = q.pop(0)
+            if cur in seen:
+                continue
+            seen.add(cur)
+            n = by_id.get(cur)
+            if not n:
+                continue
+            found.append(n)
+            for inp in n.get("inputs") or []:
+                if isinstance(inp, dict) and inp.get("link") in link_map:
+                    src = link_map[inp["link"]][0]
+                    if src not in seen:
+                        q.append(src)
+        return found
+
+    pos_txt, neg_txt = [], []
+    params = {}
+    model_name = ""
+    loras = []
+    samplers = [n for n in nodes if isinstance(n, dict) and "KSampler" in str(n.get("type") or "")]
+    if samplers:
+        s = samplers[0]
+        for inp in s.get("inputs") or []:
+            if not isinstance(inp, dict) or inp.get("link") not in link_map:
+                continue
+            nm = str(inp.get("name") or "")
+            ups = upstream_nodes(link_map[inp["link"]][0])
+            if nm == "positive":
+                pos_txt = [str((u.get("widgets_values") or [""])[0]) for u in ups if "TextEncode" in str(u.get("type") or "") and (u.get("widgets_values") or [""])[0]]
+            elif nm == "negative":
+                neg_txt = [str((u.get("widgets_values") or [""])[0]) for u in ups if "TextEncode" in str(u.get("type") or "") and (u.get("widgets_values") or [""])[0]]
+            elif nm == "model":
+                for u in ups:
+                    ut = str(u.get("type") or "")
+                    wv = u.get("widgets_values") or []
+                    if "LoraLoader" in ut and wv and isinstance(wv[0], str):
+                        nm_l = wv[0]
+                        nums = [x for x in wv[1:] if isinstance(x, (int, float)) and not isinstance(x, bool)]
+                        sm = float(nums[0]) if nums else 1.0
+                        sc = float(nums[1]) if len(nums) > 1 else sm
+                        if nm_l not in [x["name"] for x in loras]:
+                            loras.append({"name": nm_l, "model_strength": round(sm, 6), "clip_strength": round(sc, 6)})
+                    if ("CheckpointLoader" in ut or "UNETLoader" in ut or "ModelLoader" in ut) and wv:
+                        for x in wv:
+                            if isinstance(x, str) and x.strip():
+                                model_name = x.strip()
+                                break
+        wv = s.get("widgets_values") or []
+        idx = 0
+        seed_v = wv[idx] if len(wv) > idx else None
+        if isinstance(seed_v, (int, float)) and not isinstance(seed_v, bool):
+            params["seed"] = int(seed_v)
+            idx += 1
+            if len(wv) > idx and isinstance(wv[idx], str) and wv[idx] in ("fixed", "increment", "decrement", "randomize"):
+                idx += 1
+        keys_seq = [("steps", True), ("cfg", False), ("sampler", False), ("scheduler", False), ("denoise", False)]
+        for k, is_int in keys_seq:
+            if len(wv) <= idx:
+                break
+            val = wv[idx]
+            idx += 1
+            if k in ("sampler", "scheduler"):
+                if isinstance(val, str) and val.strip():
+                    params[k] = val.strip()
+            else:
+                nv = _num_val(val, integer=is_int)
+                if nv is not None:
+                    params[k] = nv
+    if not pos_txt:
+        for n in nodes:
+            if not isinstance(n, dict) or "TextEncode" not in str(n.get("type") or ""):
+                continue
+            wv = n.get("widgets_values") or []
+            txt = str(wv[0]).strip() if wv and isinstance(wv[0], str) else ""
+            if not txt:
+                continue
+            props = n.get("properties") or {}
+            title = (str(n.get("title") or "") + " " + str(props.get("Node name for S&R") or "")).lower()
+            if "negative" in title or "负面" in title or (props and "neg" in title):
+                if txt not in neg_txt:
+                    neg_txt.append(txt)
+            elif txt not in pos_txt:
+                pos_txt.append(txt)
+    if not model_name:
+        for n in nodes:
+            if not isinstance(n, dict):
+                continue
+            ut = str(n.get("type") or "")
+            if "CheckpointLoader" in ut or "UNETLoader" in ut:
+                for x in (n.get("widgets_values") or []):
+                    if isinstance(x, str) and x.strip():
+                        model_name = x.strip()
+                        break
+            if model_name:
+                break
+    if not loras:
+        for n in nodes:
+            if isinstance(n, dict) and "LoraLoader" in str(n.get("type") or ""):
+                wv = n.get("widgets_values") or []
+                if wv and isinstance(wv[0], str) and wv[0].strip():
+                    nums = [x for x in wv[1:] if isinstance(x, (int, float)) and not isinstance(x, bool)]
+                    sm = float(nums[0]) if nums else 1.0
+                    sc = float(nums[1]) if len(nums) > 1 else sm
+                    loras.append({"name": wv[0].strip(), "model_strength": round(sm, 6), "clip_strength": round(sc, 6)})
+    for n in nodes:
+        if isinstance(n, dict) and "Empty" in str(n.get("type") or "") and "Latent" in str(n.get("type") or ""):
+            wv = n.get("widgets_values") or []
+            if len(wv) >= 2 and _num_val(wv[0], True) and _num_val(wv[1], True):
+                params["size"] = "%dx%d" % (_num_val(wv[0], True), _num_val(wv[1], True))
+                break
+    if model_name:
+        params["model"] = model_name
+    res["prompt"] = "\n".join(pos_txt[:8]).strip()
+    res["negative"] = "\n".join(neg_txt[:8]).strip()
+    res["params"] = params
+    res["loras"] = loras[:32]
+    return res
+
+
+def _split_param_pairs(s):
+    parts, buf, depth, in_q = [], [], 0, False
+    for ch in str(s or ""):
+        if ch == '"':
+            in_q = not in_q
+        if not in_q:
+            if ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                depth = max(0, depth - 1)
+            elif ch == "," and depth == 0:
+                parts.append("".join(buf).strip())
+                buf = []
+                continue
+        buf.append(ch)
+    if buf:
+        parts.append("".join(buf).strip())
+    return parts
+
+
+def _parse_a1111(text):
+    res = {"prompt": "", "negative": "", "params": {}, "loras": []}
+    txt = str(text or "").strip()
+    if not txt:
+        return res
+    lines = txt.splitlines()
+    step_idx = None
+    for i, ln in enumerate(lines):
+        if ln.startswith("Steps:"):
+            step_idx = i
+    if step_idx is None and not re.search(r"\bSteps\s*:", txt):
+        return res
+    body = "\n".join(lines[:step_idx]) if step_idx is not None else txt
+    tail = lines[step_idx] if step_idx is not None else ""
+    m_neg = re.search(r"(?:^|\n)\s*Negative prompt:\s*", body)
+    if m_neg:
+        pos_part = body[:m_neg.start()].strip()
+        neg_part = body[m_neg.end():].strip()
+    else:
+        pos_part = body.strip()
+        neg_part = ""
+    params = {}
+    kv = {}
+    for part in _split_param_pairs(tail):
+        if ":" in part:
+            k, v = part.split(":", 1)
+            kv[k.strip().lower()] = v.strip()
+    if "steps" in kv and _num_val(kv["steps"], True) is not None:
+        params["steps"] = _num_val(kv["steps"], True)
+    if "cfg scale" in kv and _num_val(kv["cfg scale"]) is not None:
+        params["cfg"] = _num_val(kv["cfg scale"])
+    if "sampler" in kv and kv["sampler"]:
+        params["sampler"] = kv["sampler"]
+    for sk in ("schedule type", "scheduler"):
+        if sk in kv and kv[sk]:
+            params["scheduler"] = kv[sk]
+    if "seed" in kv and _num_val(kv["seed"], True) is not None:
+        params["seed"] = _num_val(kv["seed"], True)
+    if "size" in kv:
+        ms = re.match(r"\s*(\d+)\s*x\s*(\d+)", kv["size"])
+        if ms:
+            params["size"] = "%sx%s" % (ms.group(1), ms.group(2))
+    if "model" in kv and kv["model"]:
+        params["model"] = kv["model"].strip()
+    if "denoising strength" in kv and _num_val(kv["denoising strength"]) is not None:
+        params["denoise"] = _num_val(kv["denoising strength"])
+    res["prompt"] = pos_part
+    res["negative"] = neg_part
+    res["params"] = params
+    loras = _lora_from_tags(pos_part)
+    if not loras and "lora" in kv:
+        for item in kv["lora"].split(","):
+            nm = item.strip()
+            if nm:
+                loras.append({"name": nm, "model_strength": 1.0, "clip_strength": 1.0})
+    res["loras"] = loras[:32]
+    return res
+
+
+def _merge_meta(dst, src):
+    for k in ("prompt", "negative"):
+        if not dst.get(k) and src.get(k):
+            dst[k] = src[k]
+    for k, v in (src.get("params") or {}).items():
+        if v is not None and str(v) != "" and not dst["params"].get(k):
+            dst["params"][k] = v
+    if not dst["loras"] and src.get("loras"):
+        dst["loras"] = list(src["loras"])
+
+
+def _extract_info_from_bytes_or_path(source):
+    info = {}
+    exif_texts = []
+    with Image.open(source) as im:
+        for k, v in (im.info or {}).items():
+            if isinstance(v, (bytes, bytearray)):
+                try:
+                    info[str(k)] = v.decode("utf-8")
+                except Exception:
+                    continue
+            else:
+                info[str(k)] = v
+        try:
+            ex = im.getexif()
+            for tag, val in ex.items():
+                if tag in (270, 37510):
+                    if isinstance(val, bytes):
+                        for enc in ("utf-8", "utf-16le", "gbk"):
+                            try:
+                                s = val.decode(enc).replace("\x00", "").strip()
+                                if s:
+                                    exif_texts.append(s)
+                                    break
+                            except Exception:
+                                continue
+                    elif val:
+                        exif_texts.append(str(val).strip())
+        except Exception:
+            pass
+    if isinstance(source, (str, Path)):
+        side = Path(str(source) + ".meta.json")
+        if side.is_file():
+            try:
+                s = json.loads(side.read_text(encoding="utf-8"))
+                if isinstance(s, dict):
+                    for k, v in s.items():
+                        info.setdefault(str(k), v)
+            except Exception:
+                pass
+    return info, exif_texts
+
+
+def parse_image_metadata(source):
+    out = {"has_meta": False, "source_type": "unknown", "prompt": "", "negative": "", "params": {}, "loras": [], "has_workflow": False}
+    wf = None
+    api_prompt = None
+    try:
+        info, exif_texts = _extract_info_from_bytes_or_path(source)
+    except Exception:
+        return out
+    lower_map = {str(k).lower(): v for k, v in info.items()}
+    wf = _coerce_json(lower_map.get("workflow"))
+    api_prompt = _coerce_json(lower_map.get("prompt"))
+    acc = {"prompt": "", "negative": "", "params": {}, "loras": []}
+    found_api = False
+    api_locked = False
+    if api_prompt and any(isinstance(v, dict) and "class_type" in v for v in api_prompt.values()):
+        r1 = _parse_comfy_graph(api_prompt)
+        acc["prompt"] = r1["prompt"]
+        acc["negative"] = r1["negative"]
+        _merge_meta(acc, r1)
+        found_api = True
+        api_locked = True
+    param_text = lower_map.get("parameters")
+    if isinstance(param_text, str) and param_text.strip():
+        r2 = _parse_a1111(param_text)
+        if r2["prompt"] or r2["params"]:
+            _merge_meta(acc, r2)
+            if not api_locked:
+                acc["prompt"] = acc["prompt"] or r2["prompt"]
+                acc["negative"] = acc["negative"] or r2["negative"]
+                found_api = True
+            if not api_locked and not out["prompt"]:
+                out["source_type"] = "a1111"
+    for t in exif_texts:
+        if "Steps:" in t and not api_locked:
+            r3 = _parse_a1111(t)
+            _merge_meta(acc, r3)
+            found_api = True
+    if wf and isinstance(wf.get("nodes"), list):
+        r4 = _parse_ui_workflow(wf)
+        if api_locked:
+            for k, v in (r4.get("params") or {}).items():
+                if v is not None and str(v) != "" and not acc["params"].get(k):
+                    acc["params"][k] = v
+            if not acc["loras"] and r4.get("loras"):
+                acc["loras"] = list(r4["loras"])
+        else:
+            _merge_meta(acc, r4)
+        out["has_workflow"] = True
+    out["prompt"] = acc["prompt"]
+    out["negative"] = acc["negative"]
+    out["params"] = acc["params"]
+    out["loras"] = acc["loras"]
+    if out["prompt"] or out["negative"] or out["params"] or out["loras"] or out["has_workflow"]:
+        out["has_meta"] = True
+    if out["source_type"] == "unknown":
+        if api_prompt is not None:
+            out["source_type"] = "comfy"
+        elif wf is not None:
+            out["source_type"] = "comfy"
+        elif found_api:
+            out["source_type"] = "a1111"
+    out["_workflow"] = wf if isinstance(wf, dict) else None
+    out["_api_prompt"] = api_prompt if isinstance(api_prompt, dict) else None
+    return out
 
 
 def _model_from_info(info):
-    raw = (info or {}).get("prompt")
-    if isinstance(raw, str):
-        try:
-            raw = json.loads(raw)
-        except Exception:
-            raw = None
-    if not isinstance(raw, dict):
-        return ""
-    for spec in raw.values():
-        if not isinstance(spec, dict):
-            continue
-        ins = spec.get("inputs") or {}
-        for key in ("unet_name", "ckpt_name", "model_name"):
-            val = ins.get(key)
-            if isinstance(val, str) and val.strip():
-                return val.strip()
+    raw = _coerce_json((info or {}).get("prompt"))
+    if isinstance(raw, dict):
+        for spec in raw.values():
+            if not isinstance(spec, dict):
+                continue
+            ins = spec.get("inputs") or {}
+            for key in ("unet_name", "ckpt_name", "model_name"):
+                val = ins.get(key)
+                if isinstance(val, str) and val.strip():
+                    return val.strip()
     return ""
 
 
-def add_upload(data_bytes, prompt, filename="", source="手动", badge=""):
-    text = str(prompt or "").strip()
-    if not text:
-        raise ValueError("empty_prompt")
+def _clean_lora_list(loras):
+    clean = []
+    for it in (loras or [])[:64]:
+        if not isinstance(it, dict):
+            continue
+        nm = str(it.get("name") or "").strip()[:300]
+        if not nm:
+            continue
+        sm = _num_val(it.get("model_strength"))
+        sc = _num_val(it.get("clip_strength"))
+        clean.append({"name": nm, "model_strength": 1.0 if sm is None else sm, "clip_strength": (1.0 if sm is None else sm) if sc is None else sc})
+    return clean
+
+
+def _apply_params_to_row(row, params):
+    p = dict(row.get("params") or {})
+    for k in ("model", "size"):
+        v = str(params.get(k) or "").strip()
+        if v:
+            p[k] = v
+    for k in ("seed", "steps", "cfg", "sampler", "scheduler", "denoise"):
+        if k not in params or params.get(k) is None or str(params.get(k)).strip() == "":
+            continue
+        raw = params.get(k)
+        if k == "seed":
+            nv = _num_val(raw, integer=True)
+            if nv is not None:
+                p[k] = nv
+                row["seed"] = str(nv)
+        elif k == "steps":
+            nv = _num_val(raw, integer=True)
+            if nv is not None:
+                p[k] = nv
+        elif k in ("cfg", "denoise"):
+            nv = _num_val(raw)
+            if nv is not None:
+                p[k] = nv
+        else:
+            sv = str(raw).strip()[:120]
+            if sv:
+                p[k] = sv
+    row["params"] = p
+
+
+def add_upload(data_bytes, prompt, filename="", source="手动", badge="", negative="", extra_params=None, loras=None, nsfw=None):
     if len(data_bytes) > MAX_UPLOAD:
         raise OverflowError("too_large")
     with _save_lock:
@@ -1019,14 +1905,15 @@ def add_upload(data_bytes, prompt, filename="", source="手动", badge=""):
         tag = _clean_badge(badge)
         row = {
             "id": _new_id(),
-            "prompt": text,
-            "negative": "",
+            "prompt": str(prompt or "").strip(),
+            "negative": str(negative or "").strip(),
             "seed": "",
             "source": str(source or "手动"),
             "rarity": "",
             "created": _now(),
             "star": False,
             "staged": False,
+            "nsfw": bool(nsfw) if nsfw is not None else False,
             "badge": tag,
             "params": {},
             "stages": [],
@@ -1047,9 +1934,25 @@ def add_upload(data_bytes, prompt, filename="", source="手动", badge=""):
             with Image.open(target) as probe:
                 probe.verify()
             w, h, _info = _png_meta(target)
-            auto_model = _model_from_info(_info)
-            if auto_model:
-                row["params"]["model"] = auto_model
+            meta = parse_image_metadata(target)
+            if not row["prompt"] and meta["prompt"]:
+                row["prompt"] = meta["prompt"]
+            if not row["negative"] and meta["negative"]:
+                row["negative"] = meta["negative"]
+            _apply_params_to_row(row, meta["params"])
+            if isinstance(extra_params, dict):
+                _apply_params_to_row(row, extra_params)
+            clean_loras = _clean_lora_list(loras) if loras is not None else _clean_lora_list(meta["loras"])
+            if clean_loras:
+                row["params"]["lora_details"] = clean_loras
+                row["params"]["loras"] = ", ".join(x["name"] for x in clean_loras)
+            if meta.get("_workflow") or meta.get("_api_prompt"):
+                side = {"workflow": meta.get("_workflow"), "prompt": meta.get("_api_prompt")}
+                (target.parent / (target.name + ".meta.json")).write_text(
+                    json.dumps({k: v for k, v in side.items() if v is not None}, ensure_ascii=False), encoding="utf-8"
+                )
+            if not row["badge"] and not meta["params"].get("model"):
+                row["badge"] = _clean_badge(get_settings().get("manual_default_badge") or "")
             tname = row["id"] + ".webp"
             _thumb(target, THUMBS / tname)
             row["stored"] = stored
@@ -1077,6 +1980,8 @@ def add_upload(data_bytes, prompt, filename="", source="手动", badge=""):
         items.append(row)
         data["items"] = items
         _write(data)
+        if nsfw is None and get_settings()["auto_nsfw_detect"]:
+            _schedule_auto_nsfw(row["id"])
         return _public(row)
 
 
@@ -1213,6 +2118,10 @@ async def gallery_manual(request):
         text = ""
         name = ""
         badge = ""
+        negative = ""
+        nsfw_flag = None
+        extra_params = None
+        loras = None
         async for part in multipart:
             if part.name == "image" and part.filename is not None:
                 chunks = []
@@ -1229,11 +2138,29 @@ async def gallery_manual(request):
                 name = part.filename
             elif part.name == "prompt":
                 text = (await part.read()).decode("utf-8", "replace")
+            elif part.name == "negative":
+                negative = (await part.read()).decode("utf-8", "replace")
             elif part.name == "badge":
                 badge = (await part.read()).decode("utf-8", "replace")
+            elif part.name == "nsfw":
+                raw_nsfw = (await part.read()).decode("utf-8", "replace").strip().lower()
+                nsfw_flag = raw_nsfw in ("1", "true", "on", "yes")
+            elif part.name == "params_json":
+                raw_p = (await part.read()).decode("utf-8", "replace")
+                obj = _coerce_json(raw_p)
+                if obj is not None:
+                    extra_params = obj
+            elif part.name == "loras_json":
+                raw_l = (await part.read()).decode("utf-8", "replace")
+                try:
+                    arr = json.loads(raw_l)
+                    if isinstance(arr, list):
+                        loras = arr
+                except Exception:
+                    pass
         if payload is None:
             return web.json_response({"error": "image_required"}, status=400)
-        row = add_upload(payload, text, name, badge=badge)
+        row = add_upload(payload, text, name, badge=badge, negative=negative, extra_params=extra_params, loras=loras, nsfw=nsfw_flag)
         return web.json_response({"item": row, "total": len(_read().get("items", []))}, status=201)
     except OverflowError as exc:
         if str(exc) == "full":
