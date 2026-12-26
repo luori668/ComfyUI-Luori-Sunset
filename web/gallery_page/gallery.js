@@ -1752,7 +1752,7 @@ document.addEventListener("keydown", (e) => {
 });
 
 const ctxState = { id: null };
-const lbState = { detail: null, pos: 0, orig: false, unblur: false, curW: 0 };
+const lbState = { detail: null, pos: 0, orig: false, unblur: false, curW: 0, panX: 0, panY: 0 };
 const nsfwMon = { timer: null, inFlight: 0, lastActive: 0, lastInfo: null, polling: false };
 
 function hideCardCtxMenu() {
@@ -1919,6 +1919,57 @@ async function openLightboxForId(id, pos = 0) {
   } catch (e) { toast("读取原图失败：" + e.message); }
 }
 
+function clampLbPan() {
+  const stage = $("lbStage");
+  const imgEl = $("lbImg");
+  const r = imgEl.getBoundingClientRect();
+  const maxX = r.width / 2 + stage.clientWidth / 2 - 60;
+  const maxY = r.height / 2 + stage.clientHeight / 2 - 60;
+  lbState.panX = Math.max(-maxX, Math.min(maxX, lbState.panX));
+  lbState.panY = Math.max(-maxY, Math.min(maxY, lbState.panY));
+}
+
+function applyLbView() {
+  const stage = $("lbStage");
+  const imgEl = $("lbImg");
+  stage.classList.toggle("orig", !!lbState.orig);
+  stage.classList.toggle("fit", !lbState.orig);
+  if (lbState.orig && lbState.curW > 0) {
+    imgEl.style.width = Math.round(lbState.curW) + "px";
+    imgEl.style.transform = `translate(${Math.round(lbState.panX)}px, ${Math.round(lbState.panY)}px)`;
+  } else {
+    imgEl.style.width = "";
+    imgEl.style.transform = "";
+  }
+}
+
+function resetLbView() {
+  lbState.orig = false;
+  lbState.curW = 0;
+  lbState.panX = 0;
+  lbState.panY = 0;
+  applyLbView();
+}
+
+function setLbOrigWidth(w, panX = 0, panY = 0) {
+  lbState.orig = true;
+  lbState.curW = Math.max(80, Math.min(12000, Math.round(w)));
+  lbState.panX = panX;
+  lbState.panY = panY;
+  clampLbPan();
+  applyLbView();
+}
+
+function lbFitWidth() {
+  const stage = $("lbStage");
+  const imgEl = $("lbImg");
+  const natW = imgEl.naturalWidth || 1200;
+  const natH = imgEl.naturalHeight || 900;
+  const availW = Math.max(100, stage.clientWidth - 36);
+  const availH = Math.max(100, stage.clientHeight - 36);
+  return Math.min(natW, availW, availH * (natW / natH));
+}
+
 function openLightboxForDetail(d, pos = 0) {
   if (!d || !d.images || !d.images.length) { toast("这张卡片没有可预览的图片"); return; }
   lbState.detail = d;
@@ -1926,6 +1977,8 @@ function openLightboxForDetail(d, pos = 0) {
   lbState.orig = false;
   lbState.unblur = false;
   lbState.curW = 0;
+  lbState.panX = 0;
+  lbState.panY = 0;
   hideCardCtxMenu();
   $("lightbox").classList.remove("hidden");
   renderLightbox();
@@ -1943,6 +1996,8 @@ function stepLightbox(step) {
   lbState.pos = (lbState.pos + step + d.images.length) % d.images.length;
   lbState.orig = false;
   lbState.curW = 0;
+  lbState.panX = 0;
+  lbState.panY = 0;
   renderLightbox();
 }
 
@@ -1954,31 +2009,26 @@ function renderLightbox() {
   if (!im) return;
   const imgEl = $("lbImg");
   imgEl.src = im.url;
-  imgEl.style.width = "";
   $("lbNewTab").href = im.url;
   $("lbTitle").textContent = `查看原图 · #${String(d.id).slice(-10)} · ${im.filename || "图片"}`;
-  $("lbFoot").textContent = `${im.w && im.h ? im.w + " × " + im.h + " · " : ""}${fmtBytes(im.bytes)} · 第 ${lbState.pos + 1} / ${imgs.length} 张 · 滚轮缩放，Esc 关闭` + (isGlobalNsfwBlurOn() && d.nsfw ? " · 已遵循 NSFW 模糊规则" : "");
+  $("lbFoot").textContent = `${im.w && im.h ? im.w + " × " + im.h + " · " : ""}${fmtBytes(im.bytes)} · 第 ${lbState.pos + 1} / ${imgs.length} 张 · 滚轮缩放 · 按住左键拖动图片 · 双击切 1:1/适应 · 单击空白或 Esc 关闭` + (isGlobalNsfwBlurOn() && d.nsfw ? " · 已遵循 NSFW 模糊规则" : "");
   const multi = imgs.length > 1;
   $("lbPrev").classList.toggle("hidden", !multi);
   $("lbNext").classList.toggle("hidden", !multi);
   const blurred = !!(d.nsfw && isGlobalNsfwBlurOn() && !lbState.unblur && !state.unblurIds.has(d.id));
   imgEl.classList.toggle("lb-blurred", blurred);
   $("lbBlurTip").classList.toggle("hidden", !blurred);
-  $("lbStage").classList.toggle("orig", lbState.orig);
-  $("lbStage").classList.toggle("fit", !lbState.orig);
+  applyLbView();
 }
 
 $("lbCloseBtn").addEventListener("click", closeLightbox);
 $("lbPrev").addEventListener("click", () => stepLightbox(-1));
 $("lbNext").addEventListener("click", () => stepLightbox(1));
-$("lbFitBtn").addEventListener("click", () => { lbState.orig = false; lbState.curW = 0; renderLightbox(); });
+$("lbFitBtn").addEventListener("click", resetLbView);
 $("lbOrigBtn").addEventListener("click", () => {
   const d = lbState.detail;
   const im = d && d.images[lbState.pos];
-  lbState.orig = true;
-  lbState.curW = (im && im.w) || $("lbImg").naturalWidth || 1200;
-  renderLightbox();
-  $("lbImg").style.width = lbState.curW + "px";
+  setLbOrigWidth((im && im.w) || $("lbImg").naturalWidth || 1200, 0, 0);
 });
 $("lbUnblurBtn").addEventListener("click", (e) => {
   e.stopPropagation();
@@ -1995,16 +2045,85 @@ $("lbUnblurBtn").addEventListener("click", (e) => {
 });
 $("lbStage").addEventListener("wheel", (e) => {
   e.preventDefault();
+  if (e.target.closest("button")) return;
+  const stage = $("lbStage");
   const imgEl = $("lbImg");
-  const curW = imgEl.getBoundingClientRect().width || imgEl.naturalWidth || 800;
+  const rect = imgEl.getBoundingClientRect();
+  const curW = rect.width || imgEl.naturalWidth || 800;
   const nextW = Math.max(80, Math.min(12000, Math.round(curW * (e.deltaY < 0 ? 1.15 : 1 / 1.15))));
-  lbState.orig = true;
-  lbState.curW = nextW;
-  $("lbStage").classList.remove("fit");
-  $("lbStage").classList.add("orig");
-  imgEl.style.width = nextW + "px";
+  if (e.deltaY > 0 && nextW <= lbFitWidth() * 1.03) { resetLbView(); return; }
+  const ratioX = curW > 0 ? (e.clientX - rect.left) / rect.width : 0.5;
+  const ratioY = rect.height > 0 ? (e.clientY - rect.top) / rect.height : 0.5;
+  const nextH = rect.height * (nextW / (rect.width || 1));
+  const sr = stage.getBoundingClientRect();
+  const newLeft = e.clientX - ratioX * nextW;
+  const newTop = e.clientY - ratioY * nextH;
+  const panX = (newLeft + nextW / 2) - (sr.left + sr.width / 2);
+  const panY = (newTop + nextH / 2) - (sr.top + sr.height / 2);
+  setLbOrigWidth(nextW, panX, panY);
 }, { passive: false });
-$("lbStage").addEventListener("click", (e) => { if (e.target === $("lbStage")) closeLightbox(); });
+
+const lbDrag = { active: false, moved: false, suppressClick: false, sx: 0, sy: 0, startX: 0, startY: 0, pid: null };
+
+$("lbStage").addEventListener("pointerdown", (e) => {
+  if (e.button !== 0) return;
+  if (e.target.closest("button")) return;
+  lbDrag.active = true;
+  lbDrag.moved = false;
+  lbDrag.sx = e.clientX;
+  lbDrag.sy = e.clientY;
+  lbDrag.startX = lbState.panX;
+  lbDrag.startY = lbState.panY;
+  lbDrag.pid = e.pointerId;
+});
+
+$("lbStage").addEventListener("pointermove", (e) => {
+  if (!lbDrag.active || e.pointerId !== lbDrag.pid) return;
+  const dx = e.clientX - lbDrag.sx;
+  const dy = e.clientY - lbDrag.sy;
+  if (!lbDrag.moved && Math.hypot(dx, dy) < 4) return;
+  if (!lbDrag.moved) {
+    lbDrag.moved = true;
+    try { $("lbStage").setPointerCapture(e.pointerId); } catch {}
+    if (!lbState.orig) {
+      lbState.curW = $("lbImg").getBoundingClientRect().width || $("lbImg").naturalWidth || 800;
+      lbState.orig = true;
+    }
+    $("lbStage").classList.add("dragging");
+  }
+  e.preventDefault();
+  lbState.panX = lbDrag.startX + dx;
+  lbState.panY = lbDrag.startY + dy;
+  clampLbPan();
+  applyLbView();
+});
+
+function endLbDrag(e) {
+  if (!lbDrag.active) return;
+  if (e && e.pointerId !== undefined && e.pointerId !== lbDrag.pid) return;
+  try { if (e && e.pointerId !== undefined) $("lbStage").releasePointerCapture(e.pointerId); } catch {}
+  lbDrag.active = false;
+  lbDrag.pid = null;
+  $("lbStage").classList.remove("dragging");
+  if (lbDrag.moved) {
+    lbDrag.suppressClick = true;
+    setTimeout(() => { lbDrag.suppressClick = false; }, 100);
+  }
+}
+$("lbStage").addEventListener("pointerup", endLbDrag);
+$("lbStage").addEventListener("pointercancel", endLbDrag);
+$("lbImg").addEventListener("dragstart", (e) => e.preventDefault());
+$("lbImg").addEventListener("dblclick", (e) => {
+  e.preventDefault();
+  e.stopPropagation();
+  if (lbState.orig) resetLbView();
+  else {
+    const d = lbState.detail;
+    const im = d && d.images[lbState.pos];
+    setLbOrigWidth((im && im.w) || $("lbImg").naturalWidth || 1200, 0, 0);
+  }
+});
+$("lbStage").addEventListener("click", (e) => { if (e.target === $("lbStage") && !lbDrag.suppressClick) closeLightbox(); });
 
 function fmtNsfwPct(v) {
   return (Number(v) || 0).toFixed(1) + "%";
