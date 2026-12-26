@@ -13,6 +13,9 @@ button, input, select, textarea { font-family: inherit; font-size: inherit; }
 .navtab, .navtab-action { background: #221b2e; color: #bfb6d4; border: 1px solid #352b49; padding: 7px 14px; border-radius: 8px; cursor: pointer; }
 .navtab-action { color: #ffb08a; border-color: #4a3542; background: rgba(255, 92, 138, .08); }
 .navtab-action:hover { border-color: #ff5c8a; color: #fff; }
+.nsfw-top-state { font-size: 12px; font-weight: 700; white-space: nowrap; flex-shrink: 0; padding: 0 2px; }
+.nsfw-top-state.on { color: #4ade80; }
+.nsfw-top-state.off { color: #ff5c7a; }
 .dir-menu-wrap { position: relative; display: inline-flex; }
 .dir-menu-wrap .dir-arrow { border-top-left-radius: 0; border-bottom-left-radius: 0; padding-left: 7px; padding-right: 7px; margin-left: -5px; }
 .dir-menu { position: absolute; top: calc(100% + 6px); left: 0; z-index: 60; width: 250px; background: #1f182c; border: 1px solid #4b3b66; border-radius: 9px; padding: 5px; box-shadow: 0 10px 30px rgba(0, 0, 0, .5); display: flex; flex-direction: column; gap: 3px; }

@@ -1826,6 +1826,20 @@ def _unload_nsfw_model_sync():
     return {"unloaded": had}
 
 
+async def load_nsfw_model_async():
+    loop = asyncio.get_running_loop()
+
+    def _job():
+        already = _NSFW_CACHE["model"] is not None
+        _ensure_nsfw_files_sync()
+        _get_nsfw_model_sync()
+        _set_nsfw_state(stage="ready", loading=False, error="")
+        return already
+
+    already = await loop.run_in_executor(_NSFW_EXECUTOR, _job)
+    return {"loaded": _NSFW_CACHE["model"] is not None, "already_loaded": already}
+
+
 async def unload_nsfw_model_async():
     loop = asyncio.get_running_loop()
     return await loop.run_in_executor(_NSFW_EXECUTOR, _unload_nsfw_model_sync)

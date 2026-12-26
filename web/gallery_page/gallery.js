@@ -2348,6 +2348,13 @@ function fmtNsfwPct(v) {
 
 function renderNsfwModelStatus(info) {
   if (!info) return;
+  const topState = $("nsfwModelTopState");
+  if (topState) {
+    const isLoaded = !!info.loaded;
+    topState.textContent = isLoaded ? "模型已加载" : "模型未加载";
+    topState.classList.toggle("on", isLoaded);
+    topState.classList.toggle("off", !isLoaded);
+  }
   const stText = $("nsfwModelStateText");
   if (stText) {
     if (info.downloading) stText.textContent = `AI 识别模型：正在下载 ${fmtNsfwPct(info.percent)}（来源 ${info.source || "…"}）`;
@@ -2478,6 +2485,38 @@ async function unloadNsfwModelNow() {
 
 $("btnUnloadNsfwModel").addEventListener("click", unloadNsfwModelNow);
 if ($("btnUnloadNsfwTop")) $("btnUnloadNsfwTop").addEventListener("click", unloadNsfwModelNow);
+
+let nsfwLoadingBtn = false;
+
+async function loadNsfwModelNow() {
+  if (nsfwLoadingBtn || nsfwUnloading) return;
+  nsfwLoadingBtn = true;
+  const btnTop = $("btnLoadNsfwTop");
+  const btns = [btnTop, $("btnUnloadNsfwTop"), $("btnUnloadNsfwModel")].filter(Boolean);
+  for (const b of btns) b.disabled = true;
+  const oldTxt = btnTop ? btnTop.textContent : "";
+  if (btnTop) btnTop.textContent = "加载中…";
+  nsfwMon.inFlight++;
+  kickNsfwMonitor();
+  try {
+    const r = await postJSON("/luori/api/nsfw_model_load", {});
+    nsfwMon.lastInfo = r;
+    nsfwMon.lastActive = Date.now();
+    renderNsfwModelStatus(r);
+    const devTxt = r.device === "cpu" ? "CPU 内存" : "显卡显存";
+    toast(r.already_loaded ? "模型已处于加载状态（" + devTxt + "）" : "NSFW 识别模型已加载到" + devTxt, 3000);
+  } catch (e) {
+    toast("加载识别模型失败：" + e.message, 5000);
+  } finally {
+    nsfwMon.inFlight = Math.max(0, nsfwMon.inFlight - 1);
+    if (btnTop) btnTop.textContent = oldTxt || "加载NSFW模型";
+    for (const b of btns) b.disabled = false;
+    nsfwLoadingBtn = false;
+    kickNsfwMonitor();
+  }
+}
+
+if ($("btnLoadNsfwTop")) $("btnLoadNsfwTop").addEventListener("click", loadNsfwModelNow);
 
 async function refreshStorageInfo() {
   const elBox = $("storageInfoText");

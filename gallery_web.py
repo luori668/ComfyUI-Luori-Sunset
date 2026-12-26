@@ -1291,12 +1291,16 @@ async def api_parse_meta(request):
         if suffix not in kg._IMG_SUFFIXES:
             suffix = ".png"
         tmp = kg.UPLOADS.parent / ("_meta_probe_" + os.urandom(6).hex() + suffix)
-        kg._ensure()
+
+        def _write_and_parse():
+            kg._ensure()
+            tmp.write_bytes(payload)
+            return kg.parse_image_metadata(tmp)
+
         ai_res = None
         ai_err = ""
         try:
-            tmp.write_bytes(payload)
-            meta = kg.parse_image_metadata(tmp)
+            meta = await asyncio.to_thread(_write_and_parse)
             if kg.get_settings()["auto_nsfw_detect"]:
                 try:
                     ai_res = await kg.detect_nsfw_async(tmp)
@@ -1334,6 +1338,19 @@ async def api_nsfw_model_prepare(request):
         return web.json_response({"ok": True, "installed": bool(r.get("installed"))}, headers={"Cache-Control": "no-store"})
     except Exception as exc:
         return web.json_response({"ok": False, "error": str(exc)[:240]}, status=500)
+
+
+async def api_nsfw_model_load(request):
+    try:
+        r = await kg.load_nsfw_model_async()
+        info = kg.nsfw_model_info()
+        info.update(r)
+        info["ok"] = True
+        return web.json_response(info, headers={"Cache-Control": "no-store"})
+    except Exception as exc:
+        info = kg.nsfw_model_info()
+        info.update({"ok": False, "error": str(exc)[:240]})
+        return web.json_response(info, status=500, headers={"Cache-Control": "no-store"})
 
 
 async def api_nsfw_model_unload(request):
@@ -1919,6 +1936,7 @@ for _m, _p, _h in [
     ("POST", "/luori/api/nsfw", api_nsfw),
     ("GET", "/luori/api/nsfw_model_status", api_nsfw_model_status),
     ("POST", "/luori/api/nsfw_model_prepare", api_nsfw_model_prepare),
+    ("POST", "/luori/api/nsfw_model_load", api_nsfw_model_load),
     ("POST", "/luori/api/nsfw_model_unload", api_nsfw_model_unload),
     ("POST", "/luori/api/detect_nsfw", api_detect_nsfw),
     ("POST", "/luori/api/rescan", api_rescan),

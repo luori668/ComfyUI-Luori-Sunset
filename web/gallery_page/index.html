@@ -36,6 +36,8 @@
         <span class="slider"></span>
         <span>图像对比</span>
       </label>
+      <span class="nsfw-top-state off" id="nsfwModelTopState" title="NSFW 识别模型是否已加载到内存/显存">模型未加载</span>
+      <button type="button" class="navtab-action" id="btnLoadNsfwTop" title="立即把 NSFW 识别模型加载到显存/内存（未下载会先自动下载约 328MB；开启 CPU 运行时加载到内存）">加载NSFW模型</button>
       <button type="button" class="navtab-action" id="btnUnloadNsfwTop" title="卸载已加载的 NSFW 识别模型并释放显存（下次识别会自动重新加载）">卸载NSFW模型</button>
     </nav>
   </div>
