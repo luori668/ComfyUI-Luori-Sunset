@@ -104,7 +104,8 @@ function fmtBytes(n) {
 async function apiFetch(url, opts) {
   const res = await fetch(url, opts);
   let data = null;
-  try { data = await res.json(); } catch (e) { data = null; }
+  let parsed = false;
+  try { data = await res.json(); parsed = true; } catch (e) { parsed = false; }
   if (!res.ok) {
     const msg = (data && (data.error || data.message)) || ("HTTP " + res.status);
     const err = new Error(msg);
@@ -112,6 +113,7 @@ async function apiFetch(url, opts) {
     err.status = res.status;
     throw err;
   }
+  if (!parsed) throw new Error("接口返回数据解析失败，请重试");
   return data;
 }
 
@@ -624,10 +626,24 @@ function appendLoraRow(l, mark = true) {
   row.className = "lora-edit-row";
   const sm = l.model_strength == null ? "" : l.model_strength;
   const sc = l.clip_strength == null ? sm : l.clip_strength;
+  const stg = Array.isArray(l.stages) ? l.stages.join("+") : (l.stage || "");
+  row._stages = Array.isArray(l.stages) ? l.stages.slice() : (stg ? [stg] : []);
   row.innerHTML = `<input data-lname type="text" placeholder="LoRA 名称 / 文件名" value="${esc(l.name || "")}" title="${esc(l.name || "")}">` +
     `<input data-lsm type="number" step="0.05" placeholder="模型" title="模型权重 strength_model" value="${esc(sm)}">` +
     `<input data-lsc type="number" step="0.05" placeholder="CLIP" title="CLIP 权重 strength_clip" value="${esc(sc)}">` +
+    `<label class="l-act" title="勾选=开启（绿色），不勾=未开启（红色）"><input data-lact type="checkbox"${l.active === false ? "" : " checked"}>启用</label>` +
+    `<span class="l-stg">${esc(stg)}</span>` +
     `<button type="button" class="l-del" title="移除这条 LoRA">✕</button>`;
+  const syncColor = () => {
+    const on = row.querySelector("[data-lact]").checked;
+    row.classList.toggle("l-on", on);
+    row.classList.toggle("l-off", !on);
+  };
+  syncColor();
+  row.querySelector("[data-lact]").addEventListener("change", () => {
+    syncColor();
+    markDetailDirty(true);
+  });
   row.querySelector(".l-del").addEventListener("click", () => {
     row.remove();
     if (!$("loraList").querySelector(".lora-edit-row")) renderLoraEditor([]);
@@ -646,6 +662,8 @@ function readLoraRows() {
       name,
       model_strength: row.querySelector("[data-lsm]").value,
       clip_strength: row.querySelector("[data-lsc]").value,
+      active: row.querySelector("[data-lact]").checked,
+      stages: Array.isArray(row._stages) ? row._stages.slice() : [],
     });
   }
   return out;
@@ -664,10 +682,16 @@ function renderLoraView(loraDetails) {
     $("loraViewList").innerHTML = `<div class="lora-empty">未记录 LoRA（点右上角「✏️ 编辑」可手动添加）</div>`;
     return;
   }
-  $("loraViewList").innerHTML = list.map((l) => {
+  const onCnt = list.filter((l) => l && l.active !== false).length;
+  const offCnt = list.length - onCnt;
+  const sum = `<div class="lora-summary">共 ${list.length} 个：开启 ${onCnt} · 未开启 ${offCnt}（绿=开启，红=未开启）</div>`;
+  $("loraViewList").innerHTML = sum + list.map((l) => {
+    const on = !l || l.active !== false;
     const sm = l.model_strength == null || l.model_strength === "" ? "-" : l.model_strength;
     const sc = l.clip_strength == null || l.clip_strength === "" ? sm : l.clip_strength;
-    return `<div class="lora-item">${esc(l.name || "")}<span class="w">模型 ${esc(sm)} · CLIP ${esc(sc)}</span></div>`;
+    const stg = Array.isArray(l.stages) && l.stages.length ? l.stages.join("+") : (l.stage || "");
+    const stgHtml = stg ? `<span class="lora-stg">${esc(stg)}</span>` : "";
+    return `<div class="lora-item ${on ? "l-on" : "l-off"}"><span class="ln">${esc(l.name || "")}</span>${stgHtml}<span class="lora-tag">${on ? "开启" : "未开启"}</span><span class="w">模型 ${esc(sm)} · CLIP ${esc(sc)}</span></div>`;
   }).join("");
 }
 
@@ -1266,32 +1290,58 @@ function initManualBadgeChips() {
   ).join("");
 }
 
+function parseLoraLineObj(line, refLoras) {
+  const raw = String(line || "").trim();
+  if (!raw) return null;
+  const parts = raw.split("|").map((x) => x.trim());
+  const name = parts[0];
+  if (!name) return null;
+  const sm = Number(parts[1]);
+  const sc = Number(parts[2]);
+  const smv = Number.isFinite(sm) && parts[1] !== "" ? sm : 1;
+  const scv = Number.isFinite(sc) && parts[2] !== "" ? sc : smv;
+  const refs = Array.isArray(refLoras) ? refLoras : [];
+  const ref = refs.find((r) => r && r.name === name && Number(r.model_strength) === smv) || refs.find((r) => r && r.name === name);
+  let active = ref ? ref.active !== false : true;
+  if (parts.length >= 4 && parts[3] !== "") {
+    active = !["关", "关闭", "未开启", "off", "false", "0", "no"].includes(parts[3].toLowerCase());
+  }
+  const stages = ref && Array.isArray(ref.stages) ? ref.stages.slice() : [];
+  return { name, model_strength: smv, clip_strength: scv, active, stages };
+}
+
 function lorasToText(loras) {
   if (!Array.isArray(loras)) return "";
   return loras.map((l) => {
     const sm = l.model_strength == null ? 1 : l.model_strength;
     const sc = l.clip_strength == null ? sm : l.clip_strength;
-    return `${l.name || ""} | ${sm} | ${sc}`;
+    return `${l.name || ""} | ${sm} | ${sc}` + (l.active === false ? " | 关" : "");
   }).join("\n");
 }
 
-function textToLoras(text) {
+function textToLoras(text, refLoras) {
   const out = [];
   for (const rawLine of String(text || "").split("\n")) {
-    const line = rawLine.trim();
-    if (!line) continue;
-    const parts = line.split("|").map((x) => x.trim());
-    const name = parts[0];
-    if (!name) continue;
-    const sm = Number(parts[1]);
-    const sc = Number(parts[2]);
-    out.push({
-      name,
-      model_strength: Number.isFinite(sm) && parts[1] !== "" ? sm : 1,
-      clip_strength: Number.isFinite(sc) && parts[2] !== "" ? sc : (Number.isFinite(sm) && parts[1] !== "" ? sm : 1),
-    });
+    const item = parseLoraLineObj(rawLine, refLoras);
+    if (item) out.push(item);
   }
   return out.slice(0, 64);
+}
+
+function renderManualLoraPreview() {
+  const box = $("mLoraPreview");
+  if (!box) return;
+  const cur = currentQItem();
+  const refs = cur && cur.meta && Array.isArray(cur.meta.loras) ? cur.meta.loras : [];
+  const lines = String($("mLoras").value || "").split("\n");
+  const chips = [];
+  lines.forEach((ln, idx) => {
+    const it = parseLoraLineObj(ln, refs);
+    if (!it) return;
+    const st = it.stages && it.stages.length ? `<span class="stg">${esc(it.stages.join("+"))}</span>` : "";
+    chips.push(`<button type="button" class="ml-chip ${it.active ? "on" : "off"}" data-mli="${idx}" title="点击切换 开启 / 未开启">${it.active ? "开" : "关"} · ${esc(it.name)}${st}</button>`);
+  });
+  box.innerHTML = chips.join("");
 }
 
 function captureManualDraft() {
@@ -1321,7 +1371,10 @@ function updateManualMetaTip(cur) {
     const bits = [];
     if (m.prompt || m.negative) bits.push("提示词");
     if (m.params && Object.keys(m.params).length) bits.push("采样参数");
-    if (m.loras && m.loras.length) bits.push(`${m.loras.length} 个 LoRA`);
+    if (m.loras && m.loras.length) {
+      const offN = m.loras.filter((l) => l && l.active === false).length;
+      bits.push(offN ? `${m.loras.length} 个 LoRA（开 ${m.loras.length - offN} / 关 ${offN}）` : `${m.loras.length} 个 LoRA`);
+    }
     if (m.has_workflow) bits.push("内嵌工作流");
     tip.textContent = `已自动识别元数据（${bits.join(" / ") || "图内信息"}），已填入下方，可修改后存入${m.has_workflow ? "；存后支持恢复工作流" : ""}`;
   } else {
@@ -1380,6 +1433,7 @@ function applyItemToManualForm(cur, preserveDraft) {
   highlightMBadgeChips(d.badge || autoTag);
   updateManualMetaTip(cur);
   updateMAiNsfwTip(cur);
+  renderManualLoraPreview();
 }
 
 function renderQStrip() {
@@ -1616,7 +1670,7 @@ $("btnDoManual").addEventListener("click", async () => {
     fd.append("badge", (d.badge || "").trim());
     fd.append("nsfw", d.nsfw ? "1" : "0");
     fd.append("params_json", JSON.stringify(params));
-    fd.append("loras_json", JSON.stringify(textToLoras(d.loras)));
+    fd.append("loras_json", JSON.stringify(textToLoras(d.loras, cur.meta ? cur.meta.loras : [])));
     await apiFetch("/luori/k2/gallery/manual", { method: "POST", body: fd });
     mSavedTotal += 1;
     mQueue.splice(idxBefore, 1);
@@ -1643,6 +1697,29 @@ for (const b of document.querySelectorAll("[data-close]")) {
     if (b.dataset.close === "modalManual") closeManualModal();
   });
 }
+
+$("mLoras").addEventListener("input", () => {
+  renderManualLoraPreview();
+});
+
+$("mLoraPreview").addEventListener("click", (e) => {
+  const b = e.target.closest("[data-mli]");
+  if (!b) return;
+  const idx = Number(b.dataset.mli);
+  const lines = String($("mLoras").value || "").split("\n");
+  if (!(idx >= 0 && idx < lines.length)) return;
+  const cur = currentQItem();
+  const refs = cur && cur.meta && Array.isArray(cur.meta.loras) ? cur.meta.loras : [];
+  const parsed = parseLoraLineObj(lines[idx], refs);
+  if (!parsed) return;
+  const parts = lines[idx].split("|").map((x) => x.trim());
+  const sm = parts[1] || String(parsed.model_strength);
+  const sc = parts[2] || String(parsed.clip_strength);
+  lines[idx] = [parts[0], sm, sc, parsed.active ? "关" : "开"].join(" | ");
+  $("mLoras").value = lines.join("\n");
+  renderManualLoraPreview();
+  captureManualDraft();
+});
 
 $("mDropZone").addEventListener("dragover", (e) => {
   e.preventDefault();

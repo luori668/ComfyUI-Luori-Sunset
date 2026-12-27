@@ -5,6 +5,7 @@ import gzip
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -1062,53 +1063,257 @@ def _build_stages(graph, ids, chain):
     return out
 
 
+def _unwrap_widget_val(v):
+    hops = 0
+    while isinstance(v, dict) and "__value__" in v and hops < 8:
+        v = v.get("__value__")
+        hops += 1
+    return v
+
+
+def _lora_active_of(d):
+    return not _lora_slot_disabled(None, d)
+
+
+def _lora_slot_disabled(graph, d):
+    for fk in ("on", "active", "enabled", "apply"):
+        if fk in d:
+            fv = _unwrap_widget_val(d.get(fk))
+            if isinstance(fv, (list, tuple)):
+                fv = _resolve_value(graph, fv)
+            if fv is not None and not isinstance(fv, str) and not fv:
+                return True
+            if isinstance(fv, str) and fv.strip().lower() in ("false", "off", "no", "0"):
+                return True
+    return False
+
+
+def _node_has_lora_structure(ct, ins):
+    if not isinstance(ins, dict):
+        return False
+    low = str(ct or "").lower()
+    raw_loras = _unwrap_widget_val(ins.get("loras"))
+    if "lora" in low or isinstance(raw_loras, (list, str)) or ins.get("stack_data") or "lora_name" in ins or "lora" in ins:
+        return True
+    for k in ins:
+        if re.match(r"^lora(?:_name)?_\d+(?:_name)?$", str(k)):
+            return True
+    return False
+
+
 def _node_lora_entries(graph, ins):
     out = []
 
-    def _add(nm, sm, sc):
-        if not isinstance(nm, str) or not nm.strip() or len(out) >= 32:
+    def _add(nm, sm, sc, active=True):
+        if not isinstance(nm, str) or not nm.strip() or len(out) >= 64:
             return
         nm = nm.strip()
-        if any(it["name"] == nm for it in out):
+        if nm.lower() in ("none", "null"):
             return
         smn = _num_val(sm)
         scn = _num_val(sc)
         smf = 1.0 if smn is None else smn
         scf = smf if scn is None else scn
-        out.append({"name": nm, "model_strength": smf, "clip_strength": scf})
+        if any(it["name"] == nm and it["model_strength"] == smf and it["clip_strength"] == scf for it in out):
+            return
+        out.append({"name": nm, "model_strength": smf, "clip_strength": scf, "active": bool(active), "stages": []})
 
-    raw_list = ins.get("loras")
-    if isinstance(raw_list, list) and all(isinstance(x, dict) for x in raw_list):
-        for item in raw_list:
-            if ("active" in item and not item.get("active")) or ("enabled" in item and not item.get("enabled")):
-                continue
-            nm = None
-            for nk in ("name", "lora_name", "lora", "filename"):
-                if nk in item:
-                    v = _resolve_value(graph, item.get(nk))
-                    if isinstance(v, str) and v.strip():
-                        nm = v
-                        break
-            sm = item.get("strength_model", item.get("strength", item.get("weight")))
-            sc = item.get("strength_clip", item.get("clipStrength", item.get("clip_weight")))
-            _add(nm, _resolve_value(graph, sm), _resolve_value(graph, sc))
+    def _num_from(src, keys):
+        for k in keys:
+            if k in src and src.get(k) is not None:
+                val = _unwrap_widget_val(src.get(k))
+                v = _resolve_value(graph, val)
+                if _num_val(v) is not None:
+                    return v
+        return None
+
+    def _pair_from(src):
+        sm = _num_from(src, ("strength_model", "strength", "model_strength", "weight", "str"))
+        sc = _num_from(src, ("strength_clip", "strengthTwo", "clipStrength", "clip_strength", "clip_weight"))
+        return sm, sc
+
+    def _name_from(src):
+        for nk in ("name", "lora_name", "lora", "filename"):
+            if nk in src:
+                val = _unwrap_widget_val(src.get(nk))
+                v = _resolve_value(graph, val) if not isinstance(val, dict) else val
+                if isinstance(v, str) and v.strip() and v.strip().lower() not in ("none", "null"):
+                    return v
+        return None
+
+    def _from_list(items):
+        for item in items:
+            if isinstance(item, dict):
+                item2 = _unwrap_widget_val(item)
+                if not isinstance(item2, dict):
+                    continue
+                nm = _name_from(item2)
+                sm, sc = _pair_from(item2)
+                _add(nm, sm, sc, not _lora_slot_disabled(graph, item2))
+            elif isinstance(item, str):
+                _add(item, None, None, True)
+
+    raw_list = _unwrap_widget_val(ins.get("loras"))
+    if isinstance(raw_list, list):
+        _from_list(raw_list)
         return out
 
-    for k in ("lora_name", "lora"):
+    stack_str = None
+    sd_val = _unwrap_widget_val(ins.get("stack_data"))
+    if isinstance(sd_val, str) and sd_val.strip().startswith("["):
+        stack_str = sd_val
+    elif isinstance(raw_list, str) and raw_list.strip().startswith("["):
+        stack_str = raw_list
+    if stack_str:
+        try:
+            sdata = json.loads(stack_str)
+        except Exception:
+            sdata = None
+        if isinstance(sdata, list):
+            _from_list(sdata)
+            return out
+
+    slots = {}
+    for k, v in ins.items():
+        ks = str(k)
+        m = re.match(r"^lora_(\d+)$", ks)
+        suffix = None
+        idx = None
+        if m:
+            suffix = "_" + m.group(1)
+            idx = int(m.group(1))
+        else:
+            m2 = re.match(r"^lora_name_(\d+)$", ks) or re.match(r"^lora_(\d+)_name$", ks)
+            if m2:
+                suffix = "_" + m2.group(1)
+                idx = int(m2.group(1))
+        if idx is not None:
+            if idx not in slots or isinstance(_unwrap_widget_val(v), dict):
+                slots[idx] = (suffix, v)
+
+    if slots:
+        cap = None
+        for ck in ("num_loras", "active_loras"):
+            if ck in ins:
+                cv = _num_val(_resolve_value(graph, _unwrap_widget_val(ins.get(ck))), integer=True)
+                if cv is not None and cv >= 0:
+                    cap = cv
+                    break
+        for idx in sorted(slots.keys()):
+            if cap is not None and idx > cap:
+                continue
+            suffix, raw_v = slots[idx]
+            raw = _unwrap_widget_val(raw_v)
+            if isinstance(raw, dict):
+                nm = _name_from(raw)
+                sm, sc = _pair_from(raw)
+                _add(nm, sm, sc, not _lora_slot_disabled(graph, raw))
+            else:
+                active = True
+                for p in ("enabled", "apply", "on", "active"):
+                    fk = p + suffix
+                    if fk in ins:
+                        fv = _resolve_value(graph, _unwrap_widget_val(ins[fk]))
+                        if (fv is not None and not isinstance(fv, str) and not fv) or (isinstance(fv, str) and fv.strip().lower() in ("false", "off", "no", "0")):
+                            active = False
+                            break
+                nm = _resolve_value(graph, raw) if isinstance(raw, (list, tuple)) else raw
+                sm = _num_from(ins, ("strength_model" + suffix, "model_strength" + suffix, "strength" + suffix, "weight" + suffix))
+                sc = _num_from(ins, ("strength_clip" + suffix, "clip_strength" + suffix, "clipStrength" + suffix))
+                _add(nm, sm, sc, active)
+        return out
+
+    for k in ("lora_name", "lora", "loras"):
         if k in ins:
-            v = _resolve_value(graph, ins.get(k))
+            v = _resolve_value(graph, _unwrap_widget_val(ins.get(k)))
             if isinstance(v, str) and v.strip():
-                sm = ins.get("strength_model", ins.get("strength"))
-                sc = ins.get("strength_clip", ins.get("clipStrength"))
-                _add(v, _resolve_value(graph, sm), _resolve_value(graph, sc))
+                sm = _num_from(ins, ("strength_model", "strength"))
+                sc = _num_from(ins, ("strength_clip", "clipStrength"))
+                _add(v, sm, sc, not _lora_slot_disabled(graph, ins))
                 break
-    txt = ins.get("text")
-    if isinstance(txt, str):
-        for tag in re.finditer(r"<lora:([^:<>\n]+):([-+]?[0-9]*\.?[0-9]+)(?::([-+]?[0-9]*\.?[0-9]+))?>", txt):
-            sm = tag.group(2)
-            sc = tag.group(3) if tag.group(3) is not None else sm
-            _add(tag.group(1), sm, sc)
+    if not out:
+        txt = _unwrap_widget_val(ins.get("text"))
+        if isinstance(txt, str):
+            for ent in _lora_from_tags(txt):
+                _add(ent["name"], ent["model_strength"], ent["clip_strength"], True)
     return out
+
+
+_STAGE_NAMES = ("一采", "二采", "三采", "四采", "五采", "六采", "七采", "八采", "九采", "十采")
+
+
+def _stage_label(idx):
+    return _STAGE_NAMES[idx] if idx < len(_STAGE_NAMES) else str(idx + 1) + "采"
+
+
+def _stage_sort_key(label):
+    s = str(label or "")
+    for i, name in enumerate(_STAGE_NAMES):
+        if s == name:
+            return i
+    m = re.match(r"^(\d+)采$", s)
+    if m:
+        return int(m.group(1)) - 1
+    return 999
+
+
+def _prompt_sampler_stage_order(graph, chain=None):
+    sampler_ids = []
+    for nid, spec in graph.items():
+        if not isinstance(spec, dict):
+            continue
+        if chain and str(nid) not in chain:
+            continue
+        low = str(spec.get("class_type") or "").lower()
+        if "sampler" in low and "select" not in low:
+            sampler_ids.append(str(nid))
+    sset = set(sampler_ids)
+    sampler_ids.sort(key=lambda n: (_sampler_depth(graph, n, sset, set()), _node_key(n)))
+    return [(nid, _stage_label(i)) for i, nid in enumerate(sampler_ids)]
+
+
+def _lora_model_chain_bfs(graph, start_model_val):
+    order = []
+    seen = set()
+    q = []
+    if isinstance(start_model_val, (list, tuple)) and len(start_model_val) == 2:
+        q.append(str(start_model_val[0]))
+    while q:
+        cur = q.pop(0)
+        if cur in seen or cur not in graph:
+            continue
+        seen.add(cur)
+        spec = graph.get(cur)
+        cins = spec.get("inputs") if isinstance(spec, dict) else None
+        if not isinstance(cins, dict):
+            continue
+        order.append(str(cur))
+        for v in cins.values():
+            if isinstance(v, (list, tuple)) and len(v) == 2:
+                up = str(v[0])
+                if up in graph and up not in seen:
+                    q.append(up)
+    return order
+
+
+def _append_lora_entry(lst, ent, limit=64):
+    nm = ent.get("name")
+    if not nm:
+        return
+    for ex in lst:
+        if ex["name"] == nm and ex.get("model_strength") == ent.get("model_strength") and ex.get("clip_strength") == ent.get("clip_strength"):
+            ex_st = list(ex.get("stages") or [])
+            for s in (ent.get("stages") or []):
+                if s not in ex_st:
+                    ex_st.append(s)
+            ex["stages"] = sorted(ex_st, key=_stage_sort_key)
+            ex["active"] = bool(ex.get("active", True)) or bool(ent.get("active"))
+            return
+    if len(lst) < limit:
+        it = dict(ent)
+        it["stages"] = sorted(set(it.get("stages") or []), key=_stage_sort_key)
+        it["active"] = ent.get("active") is not False
+        lst.append(it)
 
 
 def _extract_all(prompt_id):
@@ -1118,7 +1323,6 @@ def _extract_all(prompt_id):
     out = {}
     fields = {"steps": "steps", "cfg": "cfg", "sampler_name": "sampler",
               "scheduler": "scheduler", "denoise": "denoise"}
-    loras = []
     lora_details = []
     sampler_ids = []
     chain = _chain_nodes(graph, entry)
@@ -1127,6 +1331,19 @@ def _extract_all(prompt_id):
         ordered_ids = [n for n in all_ids if str(n) in chain] + [n for n in all_ids if str(n) not in chain]
     else:
         ordered_ids = all_ids
+    ordered_samplers = _prompt_sampler_stage_order(graph, chain)
+    node_stages = {}
+    chain_lora_order = []
+    seen_cn = set()
+    for s_nid, label in ordered_samplers:
+        s_ins = (graph.get(s_nid) or {}).get("inputs") or {}
+        for cnid in reversed(_lora_model_chain_bfs(graph, s_ins.get("model"))):
+            if label not in node_stages.setdefault(cnid, []):
+                node_stages[cnid].append(label)
+            if cnid not in seen_cn:
+                seen_cn.add(cnid)
+                chain_lora_order.append(cnid)
+    visit_order = [n for n in chain_lora_order if not chain or n in chain] + [str(n) for n in ordered_ids if str(n) not in seen_cn]
     for nid in ordered_ids:
         spec = graph.get(nid)
         if not isinstance(spec, dict):
@@ -1153,15 +1370,36 @@ def _extract_all(prompt_id):
             height = ins.get("height")
             if isinstance(width, int) and isinstance(height, int) and "size" not in out:
                 out["size"] = str(width) + "x" + str(height)
-        if "lora" in low or isinstance(ins.get("loras"), list):
-            for ent in _node_lora_entries(graph, ins):
-                nm = ent["name"]
-                if nm in loras or len(loras) >= 32:
-                    continue
-                loras.append(nm)
-                lora_details.append(ent)
-    if loras:
-        out["loras"] = ", ".join(loras)
+    for nid in visit_order:
+        spec = graph.get(nid)
+        if not isinstance(spec, dict):
+            continue
+        ct = str(spec.get("class_type") or "")
+        ins = spec.get("inputs")
+        if not isinstance(ins, dict) or not _node_has_lora_structure(ct, ins):
+            continue
+        st = sorted(node_stages.get(nid, []), key=_stage_sort_key)
+        for ent in _node_lora_entries(graph, ins):
+            ent["stages"] = list(st)
+            _append_lora_entry(lora_details, ent, 64)
+    has_struct_loras = any(
+        isinstance(spec, dict) and isinstance(spec.get("inputs"), dict)
+        and (isinstance(_unwrap_widget_val(spec["inputs"].get("loras")), list) or (isinstance(_unwrap_widget_val(spec["inputs"].get("stack_data")), str) and _unwrap_widget_val(spec["inputs"].get("stack_data")).strip().startswith("[")))
+        for spec in graph.values()
+    )
+    if not lora_details and not has_struct_loras:
+        for nid in ordered_ids:
+            spec = graph.get(nid)
+            ins = spec.get("inputs") if isinstance(spec, dict) else None
+            txt = _unwrap_widget_val(ins.get("text")) if isinstance(ins, dict) else None
+            if not isinstance(txt, str):
+                continue
+            for ent in _lora_from_tags(txt):
+                ent["active"] = True
+                ent["stages"] = []
+                _append_lora_entry(lora_details, ent, 64)
+    if lora_details:
+        out["loras"] = ", ".join(x["name"] for x in lora_details)
         out["lora_details"] = lora_details
     return {"params": out, "stages": _build_stages(graph, sampler_ids, chain)}
 
@@ -1335,12 +1573,12 @@ def _write_webp_original(source, target, info):
         im.convert("RGB").save(target, format="WEBP", quality=95, method=6)
     side = {}
     for key in ("workflow", "prompt"):
-        val = info.get(key)
-        if isinstance(val, (str, dict)):
-            side[key] = val
+        val = _coerce_json(info.get(key))
+        if isinstance(val, dict):
+            side[key] = _json_safe(val)
     if side:
         (target.parent / (target.name + ".meta.json")).write_text(
-            json.dumps(side, ensure_ascii=False), encoding="utf-8"
+            json.dumps(side, ensure_ascii=False, allow_nan=False), encoding="utf-8"
         )
 
 
@@ -2038,6 +2276,16 @@ def _clean_badge(value):
     return re.sub(r"\s+", "", str(value or ""))[:16]
 
 
+def _json_safe(value):
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: _json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(v) for v in value]
+    return value
+
+
 def _coerce_json(v):
     if isinstance(v, dict):
         return v
@@ -2059,6 +2307,8 @@ def _num_val(v, integer=False):
         f = float(str(v).strip())
     except Exception:
         return None
+    if not math.isfinite(f):
+        return None
     return int(round(f)) if integer else round(f, 6)
 
 
@@ -2079,13 +2329,21 @@ def _link_value(graph, val, depth=0):
 
 def _lora_from_tags(text):
     out = []
-    for m in re.finditer(r"<lora:([^:<>\n]+)(?::([^:<>\n]+))?(?::([^:<>\n]+))?>", str(text or "")):
+    for m in re.finditer(r"<lora:([^:<>\n]+?)(?::([^:<>\n]+))?(?::([^:<>\n]+))?>", str(text or "")):
         nm = m.group(1).strip()
-        if not nm:
+        if not nm or len(out) >= 64:
+            continue
+        if m.group(2) is not None and _num_val(m.group(2)) is None:
             continue
         sm = _num_val(m.group(2))
         sc = _num_val(m.group(3)) if m.group(3) is not None else sm
-        out.append({"name": nm, "model_strength": 1.0 if sm is None else sm, "clip_strength": 1.0 if sc is None else sc})
+        if m.group(3) is not None and sc is None:
+            continue
+        smf = 1.0 if sm is None else sm
+        scf = smf if sc is None else sc
+        if any(x["name"] == nm and x["model_strength"] == smf and x["clip_strength"] == scf for x in out):
+            continue
+        out.append({"name": nm, "model_strength": smf, "clip_strength": scf, "active": True, "stages": []})
     return out
 
 
@@ -2144,7 +2402,7 @@ def _parse_comfy_graph(graph):
 
     params = {}
     model_name = ""
-    loras_rev = []
+    seen_m = set()
     if samplers:
         ins = samplers[0][2]
         v = _link_value(graph, ins.get("seed", ins.get("noise_seed")))
@@ -2169,10 +2427,6 @@ def _parse_comfy_graph(graph):
             seen_m.add(cur[0])
             lspec = graph.get(str(cur[0])) or {}
             lins = lspec.get("inputs") or {}
-            if isinstance(lins, dict):
-                grp = _node_lora_entries(graph, lins)
-                if grp:
-                    loras_rev.append(grp)
             for mk in ("unet_name", "ckpt_name", "model_name"):
                 mv = lins.get(mk)
                 if isinstance(mv, str) and mv.strip():
@@ -2208,19 +2462,85 @@ def _parse_comfy_graph(graph):
     if model_name:
         params["model"] = model_name
     loras = []
-    for grp in reversed(loras_rev):
-        for ent in grp:
-            if ent["name"] not in [x["name"] for x in loras]:
-                loras.append(ent)
-            if len(loras) >= 32:
-                break
-        if len(loras) >= 32:
-            break
+    ordered_samplers = _prompt_sampler_stage_order(graph)
+    node_stages = {}
+    chain_order = []
+    seen_cn = set()
+    for s_nid, label in ordered_samplers:
+        s_ins = (graph.get(s_nid) or {}).get("inputs") or {}
+        for cnid in reversed(_lora_model_chain_bfs(graph, s_ins.get("model"))):
+            if label not in node_stages.setdefault(cnid, []):
+                node_stages[cnid].append(label)
+            if cnid not in seen_cn:
+                seen_cn.add(cnid)
+                chain_order.append(cnid)
+    visit_ids = chain_order + [str(n) for n in sorted(graph.keys(), key=_node_key) if str(n) not in seen_cn]
+    for ns in visit_ids:
+        spec = graph.get(ns)
+        if not isinstance(spec, dict):
+            continue
+        lins = spec.get("inputs")
+        ct = str(spec.get("class_type") or "")
+        if not isinstance(lins, dict) or not _node_has_lora_structure(ct, lins):
+            continue
+        st = sorted(node_stages.get(ns, []), key=_stage_sort_key)
+        for ent in _node_lora_entries(graph, lins):
+            ent["stages"] = list(st)
+            _append_lora_entry(loras, ent, 64)
     if not loras and res["prompt"]:
-        loras = _lora_from_tags(res["prompt"])[:32]
+        loras = _lora_from_tags(res["prompt"])[:64]
     res["params"] = params
     res["loras"] = loras
     return res
+
+
+def _ui_node_lora_entries(u):
+    out = []
+    if not isinstance(u, dict) or u.get("mode") in (2, 4):
+        return out
+    ut = str(u.get("type") or "")
+    wv = _unwrap_widget_val(u.get("widgets_values"))
+    if isinstance(wv, dict):
+        wv = list(wv.values())
+    if not isinstance(wv, list):
+        return out
+
+    def _add(nm, sm, sc, active=True):
+        ent = {
+            "name": nm.strip() if isinstance(nm, str) else "",
+            "model_strength": 1.0 if _num_val(sm) is None else _num_val(sm),
+            "clip_strength": (1.0 if _num_val(sm) is None else _num_val(sm)) if _num_val(sc) is None else _num_val(sc),
+            "active": bool(active),
+            "stages": [],
+        }
+        _append_lora_entry(out, ent, 64)
+
+    def _from_item(x):
+        if not isinstance(x, dict):
+            return
+        nm = next((x[k] for k in ("name", "lora_name", "lora", "filename") if isinstance(x.get(k), str) and x.get(k).strip()), None)
+        sm = next((x[k] for k in ("strength_model", "strength", "model_strength", "weight", "str") if x.get(k) is not None), None)
+        sc = next((x[k] for k in ("strength_clip", "strengthTwo", "clip_strength", "clipStrength", "clip_weight") if x.get(k) is not None), None)
+        _add(nm, sm, sc, not _lora_slot_disabled(None, x))
+
+    for x in wv:
+        if isinstance(x, list) and x and all(isinstance(i, dict) for i in x):
+            for item in x:
+                _from_item(item)
+        elif isinstance(x, dict) and ("lora" in x or "lora_name" in x or ("name" in x and any(k in x for k in ("strength", "model_strength", "strength_model", "str")))):
+            _from_item(x)
+    norm = ut.lower().replace(" ", "").replace("_", "")
+    if not out and "loraloader" in norm and "loramanager" not in norm and wv and isinstance(wv[0], str):
+        nums = [x for x in wv[1:] if isinstance(x, (int, float)) and not isinstance(x, bool)]
+        sm = nums[0] if nums else 1.0
+        sc = nums[1] if len(nums) > 1 else sm
+        _add(wv[0], sm, sc, True)
+    if not out:
+        for x in wv:
+            if isinstance(x, str) and "<lora:" in x:
+                for ent in _lora_from_tags(x):
+                    _append_lora_entry(out, ent, 64)
+    return out
 
 
 def _parse_ui_workflow(wf):
@@ -2263,7 +2583,26 @@ def _parse_ui_workflow(wf):
     params = {}
     model_name = ""
     loras = []
-    samplers = [n for n in nodes if isinstance(n, dict) and "KSampler" in str(n.get("type") or "")]
+    samplers = [n for n in nodes if isinstance(n, dict) and n.get("mode") not in (2, 4) and "sampler" in str(n.get("type") or "").lower() and "select" not in str(n.get("type") or "").lower()]
+    def _up_ids_of(n):
+        out_s = set()
+        q = []
+        for inp in n.get("inputs") or []:
+            if isinstance(inp, dict) and inp.get("link") in link_map:
+                q.append(link_map[inp["link"]][0])
+        while q:
+            cur = q.pop(0)
+            if cur in out_s or cur not in by_id:
+                continue
+            out_s.add(cur)
+            for inp2 in by_id[cur].get("inputs") or []:
+                if isinstance(inp2, dict) and inp2.get("link") in link_map:
+                    up = link_map[inp2["link"]][0]
+                    if up not in out_s:
+                        q.append(up)
+        return out_s
+
+    samplers.sort(key=lambda n: (len([o for o in samplers if o is not n and str(o.get("id")) in _up_ids_of(n)]), _node_key(n.get("id"))))
     if samplers:
         s = samplers[0]
         for inp in s.get("inputs") or []:
@@ -2279,13 +2618,8 @@ def _parse_ui_workflow(wf):
                 for u in ups:
                     ut = str(u.get("type") or "")
                     wv = u.get("widgets_values") or []
-                    if "LoraLoader" in ut and wv and isinstance(wv[0], str):
-                        nm_l = wv[0]
-                        nums = [x for x in wv[1:] if isinstance(x, (int, float)) and not isinstance(x, bool)]
-                        sm = float(nums[0]) if nums else 1.0
-                        sc = float(nums[1]) if len(nums) > 1 else sm
-                        if nm_l not in [x["name"] for x in loras]:
-                            loras.append({"name": nm_l, "model_strength": round(sm, 6), "clip_strength": round(sc, 6)})
+                    if isinstance(wv, dict):
+                        wv = list(wv.values())
                     if ("CheckpointLoader" in ut or "UNETLoader" in ut or "ModelLoader" in ut) and wv:
                         for x in wv:
                             if isinstance(x, str) and x.strip():
@@ -2339,15 +2673,31 @@ def _parse_ui_workflow(wf):
                         break
             if model_name:
                 break
-    if not loras:
-        for n in nodes:
-            if isinstance(n, dict) and "LoraLoader" in str(n.get("type") or ""):
-                wv = n.get("widgets_values") or []
-                if wv and isinstance(wv[0], str) and wv[0].strip():
-                    nums = [x for x in wv[1:] if isinstance(x, (int, float)) and not isinstance(x, bool)]
-                    sm = float(nums[0]) if nums else 1.0
-                    sc = float(nums[1]) if len(nums) > 1 else sm
-                    loras.append({"name": wv[0].strip(), "model_strength": round(sm, 6), "clip_strength": round(sc, 6)})
+    ui_stages_map = {}
+    ui_chain_order = []
+    seen_u = set()
+    for idx, sn in enumerate(samplers):
+        label = _stage_label(idx)
+        m_up = []
+        for inp in sn.get("inputs") or []:
+            if isinstance(inp, dict) and inp.get("link") in link_map and str(inp.get("name") or "") == "model":
+                m_up = [str(u["id"]) for u in upstream_nodes(link_map[inp["link"]][0])]
+                break
+        for uid_s in reversed(m_up):
+            if label not in ui_stages_map.setdefault(uid_s, []):
+                ui_stages_map[uid_s].append(label)
+            if uid_s not in seen_u:
+                seen_u.add(uid_s)
+                ui_chain_order.append(uid_s)
+    ui_all_order = ui_chain_order + [str(n.get("id")) for n in sorted(nodes, key=lambda x: _node_key(x.get("id"))) if isinstance(n, dict) and str(n.get("id")) not in seen_u]
+    for uid_s in ui_all_order:
+        n = by_id.get(uid_s)
+        if not isinstance(n, dict):
+            continue
+        st = sorted(ui_stages_map.get(uid_s, []), key=_stage_sort_key)
+        for ent in _ui_node_lora_entries(n):
+            ent["stages"] = list(st)
+            _append_lora_entry(loras, ent, 64)
     for n in nodes:
         if isinstance(n, dict) and "Empty" in str(n.get("type") or "") and "Latent" in str(n.get("type") or ""):
             wv = n.get("widgets_values") or []
@@ -2359,7 +2709,7 @@ def _parse_ui_workflow(wf):
     res["prompt"] = "\n".join(pos_txt[:8]).strip()
     res["negative"] = "\n".join(neg_txt[:8]).strip()
     res["params"] = params
-    res["loras"] = loras[:32]
+    res["loras"] = loras[:64]
     return res
 
 
@@ -2434,11 +2784,22 @@ def _parse_a1111(text):
     res["params"] = params
     loras = _lora_from_tags(pos_part)
     if not loras and "lora" in kv:
-        for item in kv["lora"].split(","):
-            nm = item.strip()
-            if nm:
-                loras.append({"name": nm, "model_strength": 1.0, "clip_strength": 1.0})
-    res["loras"] = loras[:32]
+        loras = _lora_from_tags(kv["lora"])
+        if not loras:
+            for item in kv["lora"].split(","):
+                part = item.strip()
+                if not part:
+                    continue
+                nm = part
+                wt = 1.0
+                if ":" in part:
+                    a, b = part.rsplit(":", 1)
+                    nv = _num_val(b)
+                    if nv is not None:
+                        nm, wt = a.strip(), nv
+                if nm:
+                    loras.append({"name": nm, "model_strength": wt, "clip_strength": wt, "active": True, "stages": []})
+    res["loras"] = loras[:64]
     return res
 
 
@@ -2545,8 +2906,8 @@ def parse_image_metadata(source):
         out["has_workflow"] = True
     out["prompt"] = acc["prompt"]
     out["negative"] = acc["negative"]
-    out["params"] = acc["params"]
-    out["loras"] = acc["loras"]
+    out["params"] = _json_safe(acc["params"])
+    out["loras"] = _json_safe(acc["loras"])
     if out["prompt"] or out["negative"] or out["params"] or out["loras"] or out["has_workflow"]:
         out["has_meta"] = True
     if out["source_type"] == "unknown":
@@ -2556,8 +2917,8 @@ def parse_image_metadata(source):
             out["source_type"] = "comfy"
         elif found_api:
             out["source_type"] = "a1111"
-    out["_workflow"] = wf if isinstance(wf, dict) else None
-    out["_api_prompt"] = api_prompt if isinstance(api_prompt, dict) else None
+    out["_workflow"] = _json_safe(wf) if isinstance(wf, dict) else None
+    out["_api_prompt"] = _json_safe(api_prompt) if isinstance(api_prompt, dict) else None
     return out
 
 
@@ -2576,6 +2937,8 @@ def _model_from_info(info):
 
 
 def _clean_lora_list(loras):
+    if not isinstance(loras, list):
+        return []
     clean = []
     for it in (loras or [])[:64]:
         if not isinstance(it, dict):
@@ -2585,7 +2948,16 @@ def _clean_lora_list(loras):
             continue
         sm = _num_val(it.get("model_strength"))
         sc = _num_val(it.get("clip_strength"))
-        clean.append({"name": nm, "model_strength": 1.0 if sm is None else sm, "clip_strength": (1.0 if sm is None else sm) if sc is None else sc})
+        act_raw = it.get("active", True)
+        act = act_raw if isinstance(act_raw, bool) else str(act_raw).strip().lower() not in ("false", "0", "off", "no", "关", "")
+        raw_st = it.get("stages") if isinstance(it.get("stages"), list) else ([it.get("stage")] if it.get("stage") else [])
+        st = []
+        for s in raw_st:
+            sv = str(s or "").strip()[:8]
+            if sv and sv not in st:
+                st.append(sv)
+        st.sort(key=_stage_sort_key)
+        clean.append({"name": nm, "model_strength": 1.0 if sm is None else sm, "clip_strength": (1.0 if sm is None else sm) if sc is None else sc, "active": bool(act), "stages": st})
     return clean
 
 
@@ -2669,13 +3041,13 @@ def add_upload(data_bytes, prompt, filename="", source="手动", badge="", negat
             if isinstance(extra_params, dict):
                 _apply_params_to_row(row, extra_params)
             clean_loras = _clean_lora_list(loras) if loras is not None else _clean_lora_list(meta["loras"])
-            if clean_loras:
+            if clean_loras or loras is not None:
                 row["params"]["lora_details"] = clean_loras
                 row["params"]["loras"] = ", ".join(x["name"] for x in clean_loras)
             if meta.get("_workflow") or meta.get("_api_prompt"):
                 side = {"workflow": meta.get("_workflow"), "prompt": meta.get("_api_prompt")}
                 (target.parent / (target.name + ".meta.json")).write_text(
-                    json.dumps({k: v for k, v in side.items() if v is not None}, ensure_ascii=False), encoding="utf-8"
+                    json.dumps({k: v for k, v in side.items() if v is not None}, ensure_ascii=False, allow_nan=False), encoding="utf-8"
                 )
             if not row["badge"] and not meta["params"].get("model"):
                 row["badge"] = _clean_badge(get_settings().get("manual_default_badge") or "")

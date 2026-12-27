@@ -1,6 +1,4 @@
 # Ported from ComfyUI-Z-Image-Prompt-Builder by VividMuse-AGI (MIT License).
-# https://github.com/VividMuse-AGI/ComfyUI-Z-Image-Prompt-Builder
-# Node logic is unchanged; only comments were removed and resolution.py was inlined.
 from __future__ import annotations
 
 import json

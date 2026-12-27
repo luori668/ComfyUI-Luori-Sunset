@@ -385,8 +385,9 @@
         <label>调度器<input type="text" id="mScheduler"></label>
         <label>Denoise<input type="text" id="mDenoise"></label>
       </div>
-      <div class="m-label">LoRA（每行一条：名称 | 模型权重 | CLIP权重，如 detail.safetensors | 0.8 | 0.8）</div>
+      <div class="m-label">LoRA（每行：名称 | 模型权重 | CLIP权重；未开启会自动带 | 关。点下方标签可切换开/关）</div>
       <textarea id="mLoras" class="prompt-box" rows="2" placeholder="无则留空；可手补或从元数据自动带入"></textarea>
+      <div id="mLoraPreview" class="m-lora-preview"></div>
       <div class="m-badge-box">
         <div class="m-badge-head">
           <span>模型角标：</span>
