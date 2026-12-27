@@ -552,7 +552,15 @@ $("inpSearch").addEventListener("input", (e) => {
 });
 $("chkStarOnly").addEventListener("change", (e) => { state.starOnly = e.target.checked; state.page = 1; loadList(); });
 $("chkDupOnly").addEventListener("change", (e) => { state.dupOnly = e.target.checked; state.page = 1; loadList(); });
-$("selNsfwFilter").addEventListener("change", (e) => { state.nsfwFilter = e.target.value; state.page = 1; loadList(); });
+function setNsfwFilterMode(mode) {
+  state.nsfwFilter = mode === "hide" || mode === "only" ? mode : "";
+  $("chkNsfwHide").checked = state.nsfwFilter === "hide";
+  $("chkNsfwOnly").checked = state.nsfwFilter === "only";
+  state.page = 1;
+  loadList();
+}
+$("chkNsfwHide").addEventListener("change", (e) => { setNsfwFilterMode(e.target.checked ? "hide" : ""); });
+$("chkNsfwOnly").addEventListener("change", (e) => { setNsfwFilterMode(e.target.checked ? "only" : ""); });
 $("chkNsfwBlur").addEventListener("change", async (e) => {
   try {
     const r = await postJSON("/luori/api/settings", { nsfw_blur: e.target.checked });

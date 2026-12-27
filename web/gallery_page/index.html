@@ -62,11 +62,8 @@
   <label class="chk toggle-label"><input type="checkbox" id="chkStarOnly"><span class="slider"></span><span>只看星标</span></label>
   <label class="chk toggle-label"><input type="checkbox" id="chkDupOnly"><span class="slider"></span><span>只看重复词</span></label>
   <label class="chk toggle-label" title="开启后，标记为 NSFW 的卡片与详情大图会被模糊遮挡；点卡片右下角小眼睛可临时看清这一张"><input type="checkbox" id="chkNsfwBlur"><span class="slider"></span><span>模糊 NSFW</span></label>
-  <select id="selNsfwFilter" title="按 NSFW 标记筛选显示内容">
-    <option value="">全部内容</option>
-    <option value="hide">隐藏 NSFW</option>
-    <option value="only">只看 NSFW</option>
-  </select>
+  <label class="chk toggle-label" title="开启后不显示标记为 NSFW 的卡片（与「只看 NSFW」互斥，两个都关即为全部内容）"><input type="checkbox" id="chkNsfwHide"><span class="slider"></span><span>隐藏 NSFW</span></label>
+  <label class="chk toggle-label" title="开启后只显示标记为 NSFW 的卡片（与「隐藏 NSFW」互斥，两个都关即为全部内容）"><input type="checkbox" id="chkNsfwOnly"><span class="slider"></span><span>只看 NSFW</span></label>
   <select id="selModel"><option value="">全部模型</option></select>
   <select id="selSort">
     <option value="new">最新优先</option>
