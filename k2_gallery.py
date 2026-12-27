@@ -1062,6 +1062,55 @@ def _build_stages(graph, ids, chain):
     return out
 
 
+def _node_lora_entries(graph, ins):
+    out = []
+
+    def _add(nm, sm, sc):
+        if not isinstance(nm, str) or not nm.strip() or len(out) >= 32:
+            return
+        nm = nm.strip()
+        if any(it["name"] == nm for it in out):
+            return
+        smn = _num_val(sm)
+        scn = _num_val(sc)
+        smf = 1.0 if smn is None else smn
+        scf = smf if scn is None else scn
+        out.append({"name": nm, "model_strength": smf, "clip_strength": scf})
+
+    raw_list = ins.get("loras")
+    if isinstance(raw_list, list) and all(isinstance(x, dict) for x in raw_list):
+        for item in raw_list:
+            if ("active" in item and not item.get("active")) or ("enabled" in item and not item.get("enabled")):
+                continue
+            nm = None
+            for nk in ("name", "lora_name", "lora", "filename"):
+                if nk in item:
+                    v = _resolve_value(graph, item.get(nk))
+                    if isinstance(v, str) and v.strip():
+                        nm = v
+                        break
+            sm = item.get("strength_model", item.get("strength", item.get("weight")))
+            sc = item.get("strength_clip", item.get("clipStrength", item.get("clip_weight")))
+            _add(nm, _resolve_value(graph, sm), _resolve_value(graph, sc))
+        return out
+
+    for k in ("lora_name", "lora"):
+        if k in ins:
+            v = _resolve_value(graph, ins.get(k))
+            if isinstance(v, str) and v.strip():
+                sm = ins.get("strength_model", ins.get("strength"))
+                sc = ins.get("strength_clip", ins.get("clipStrength"))
+                _add(v, _resolve_value(graph, sm), _resolve_value(graph, sc))
+                break
+    txt = ins.get("text")
+    if isinstance(txt, str):
+        for tag in re.finditer(r"<lora:([^:<>\n]+):([-+]?[0-9]*\.?[0-9]+)(?::([-+]?[0-9]*\.?[0-9]+))?>", txt):
+            sm = tag.group(2)
+            sc = tag.group(3) if tag.group(3) is not None else sm
+            _add(tag.group(1), sm, sc)
+    return out
+
+
 def _extract_all(prompt_id):
     graph, entry = _prompt_graph(prompt_id)
     if graph is None:
@@ -1104,24 +1153,13 @@ def _extract_all(prompt_id):
             height = ins.get("height")
             if isinstance(width, int) and isinstance(height, int) and "size" not in out:
                 out["size"] = str(width) + "x" + str(height)
-        if "lora" in low:
-            val = ins.get("lora_name")
-            if isinstance(val, str) and val and val not in loras and len(loras) < 32:
-                loras.append(val)
-                lora_details.append({
-                    "name": val,
-                    "model_strength": _resolve_value(graph, ins.get("strength_model")),
-                    "clip_strength": _resolve_value(graph, ins.get("strength_clip")),
-                })
-            raw_lora_text = ins.get("text") if isinstance(ins.get("text"), str) else ""
-            for tag in re.finditer(r"<lora:([^:<>]+):([0-9.]+)(?::([0-9.]+))?>", raw_lora_text):
-                nm = tag.group(1).strip()
-                if not nm or nm in loras or len(loras) >= 32:
+        if "lora" in low or isinstance(ins.get("loras"), list):
+            for ent in _node_lora_entries(graph, ins):
+                nm = ent["name"]
+                if nm in loras or len(loras) >= 32:
                     continue
-                sm = float(tag.group(2))
-                sc = float(tag.group(3)) if tag.group(3) is not None else sm
                 loras.append(nm)
-                lora_details.append({"name": nm, "model_strength": sm, "clip_strength": sc})
+                lora_details.append(ent)
     if loras:
         out["loras"] = ", ".join(loras)
         out["lora_details"] = lora_details
@@ -2131,11 +2169,10 @@ def _parse_comfy_graph(graph):
             seen_m.add(cur[0])
             lspec = graph.get(str(cur[0])) or {}
             lins = lspec.get("inputs") or {}
-            ln = lins.get("lora_name")
-            if isinstance(ln, str) and ln.strip():
-                sm = _num_val(lins.get("strength_model"))
-                sc = _num_val(lins.get("strength_clip"))
-                loras_rev.append({"name": ln.strip(), "model_strength": 1.0 if sm is None else sm, "clip_strength": (1.0 if sm is None else sm) if sc is None else sc})
+            if isinstance(lins, dict):
+                grp = _node_lora_entries(graph, lins)
+                if grp:
+                    loras_rev.append(grp)
             for mk in ("unet_name", "ckpt_name", "model_name"):
                 mv = lins.get(mk)
                 if isinstance(mv, str) and mv.strip():
@@ -2170,7 +2207,15 @@ def _parse_comfy_graph(graph):
                 break
     if model_name:
         params["model"] = model_name
-    loras = list(reversed(loras_rev))[:32]
+    loras = []
+    for grp in reversed(loras_rev):
+        for ent in grp:
+            if ent["name"] not in [x["name"] for x in loras]:
+                loras.append(ent)
+            if len(loras) >= 32:
+                break
+        if len(loras) >= 32:
+            break
     if not loras and res["prompt"]:
         loras = _lora_from_tags(res["prompt"])[:32]
     res["params"] = params
