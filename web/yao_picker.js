@@ -14,8 +14,28 @@ const state = {
   total: 0,
   loading: false,
   selected: null,
+  fullLoaded: false,
+  fullRaw: "",
+  fullClean: "",
   facets: null,
 };
+
+let searchTimer = null;
+
+function isTopOverlay(el) {
+  if (!el) return false;
+  const list = document.querySelectorAll(".ap-overlay, .yp-overlay");
+  return list.length > 0 && list[list.length - 1] === el;
+}
+
+function isNodeAlive(node) {
+  if (!node) return false;
+  const g = node.graph;
+  if (!g) return false;
+  if (Array.isArray(g._nodes)) return g._nodes.includes(node);
+  if (typeof g.getNodeById === "function") return g.getNodeById(node.id) === node;
+  return true;
+}
 
 
 
@@ -66,13 +86,14 @@ function injectCSS() {
 .yp-meta{font-size:12px;opacity:.7;line-height:1.5}
 .yp-prompt{flex:1;overflow-y:auto;font-size:12px;line-height:1.55;white-space:pre-wrap;
   background:rgba(0,0,0,.24);border:1px solid var(--border-color,#33343c);border-radius:8px;padding:9px;min-height:80px}
+.yp-cleanline{display:flex;align-items:center;gap:6px;font-size:11.5px;opacity:.88;cursor:pointer;user-select:none}
 .yp-actions{display:flex;gap:8px}
 .yp-actions button{flex:1;height:34px;border-radius:8px;border:1px solid var(--border-color,#3a3b44);
   background:rgba(255,255,255,.06);color:inherit;cursor:pointer;font-size:13px}
 .yp-actions button.main{background:#3b6fd4;border-color:#4f8cff;color:#fff;font-weight:600}
 .yp-actions button:hover{filter:brightness(1.15)}
 .yp-empty{grid-column:1/-1;text-align:center;opacity:.5;padding:40px 0}
-.yp-node{display:flex;flex-direction:column;gap:7px;padding:10px;box-sizing:border-box;
+.yp-node{position:relative;display:flex;flex-direction:column;gap:7px;padding:10px;box-sizing:border-box;
   width:100%;height:auto;min-height:0;overflow:hidden;border-radius:12px;color:#e8ecf8;font-size:12px;
   background:
     radial-gradient(130% 90% at 100% 0%,rgba(255,46,147,.20) 0%,rgba(255,46,147,0) 58%),
@@ -160,6 +181,9 @@ function injectCSS() {
 .yp-n-trgsw.on{color:#fff;font-weight:700;border-color:rgba(255,46,147,.5);
   background:linear-gradient(135deg,rgba(26,12,48,.9),rgba(26,12,48,.9)) padding-box,linear-gradient(90deg,#FF2E93,#8B2FF7) border-box;
   box-shadow:0 0 10px -2px rgba(255,46,147,.6)}
+.yp-n-cleansw{width:100%;height:28px;border-radius:7px;cursor:pointer;font-size:10.5px;padding:0 8px;color:#B9A7E0;background:linear-gradient(180deg,#241634,#180e26);border:1px solid rgba(255,255,255,.12)}
+.yp-n-cleansw:hover{filter:brightness(1.15)}
+.yp-n-cleansw.on{color:#FFD6E7;border-color:rgba(255,46,147,.5);background:linear-gradient(180deg,#3b1230,#241026)}
 .yp-n-prev{position:relative;flex:0 0 200px;height:200px;border-radius:10px;overflow:hidden;
   display:flex;align-items:center;justify-content:center;cursor:zoom-in;
   background:radial-gradient(120% 120% at 50% 0%,rgba(255,46,147,.12),rgba(0,0,0,.42) 72%);
@@ -213,7 +237,8 @@ function toast(msg, ok = true) {
 
 
 function buildModal() {
-  if ($("#yp-overlay")) return;
+  const ex = $("#yp-overlay");
+  if (ex) { document.body.appendChild(ex); return; }
 
   const wrap = document.createElement("div");
   wrap.id = "yp-overlay";
@@ -236,6 +261,7 @@ function buildModal() {
           <img class="yp-big" alt="">
           <div class="yp-meta">未选择</div>
           <div class="yp-prompt"></div>
+          <label class="yp-cleanline"><input type="checkbox" class="yp-clean-chk"> 净化水印（同步节点开关，勾选框决定预览与复制版本）</label>
           <div class="yp-actions">
             <button class="yp-use main">用这张</button>
             <button class="yp-copy">复制提示词</button>
@@ -252,8 +278,12 @@ function buildModal() {
 
   const grid = $(".yp-grid", wrap);
   grid.addEventListener("scroll", () => {
-    if (state.loading) return;
-    if (grid.scrollTop + grid.clientHeight > grid.scrollHeight - 360) loadMore();
+    if (grid.scrollTop + grid.clientHeight <= grid.scrollHeight - 360) return;
+    if (state.loading) {
+      if (state._loadingGen === (state._gen || 0)) state._pendingBottom = true;
+      return;
+    }
+    loadMore();
   });
 
   
@@ -278,19 +308,41 @@ function buildModal() {
     reload();
   });
 
-  let timer = null;
   $(".yp-search", wrap).addEventListener("input", (e) => {
-    clearTimeout(timer);
-    timer = setTimeout(() => {
-      state.q = e.target.value.trim();
+    const inputEl = e.target;
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => {
+      searchTimer = null;
+      if (!inputEl.isConnected || !$("#yp-overlay") || $(".yp-search") !== inputEl) return;
+      state.q = inputEl.value.trim();
       reload();
     }, 260);
+  });
+
+  $(".yp-clean-chk", wrap).addEventListener("change", (e) => {
+    if (!state.node) return;
+    if (!isNodeAlive(state.node)) {
+      toast("该节点已不在画布上，请先重新添加节点", false);
+      closeModal();
+      return;
+    }
+    setWidget(state.node, "clean_text", !!e.target.checked);
+    state.node.__ypPanel?.sync();
+    renderModalPrompt();
   });
 
   $(".yp-use", wrap).addEventListener("click", useSelected);
   $(".yp-copy", wrap).addEventListener("click", async () => {
     if (!state.selected) return;
-    const txt = $(".yp-prompt", wrap).textContent || "";
+    const txt = await ensureFullPrompt();
+    if (txt === null) {
+      toast("已切换选中图片，本次未复制；请在新选中的图上重新点复制", false);
+      return;
+    }
+    if (!txt) {
+      toast("完整提示词未加载成功，未复制摘要；请稍候再试", false);
+      return;
+    }
     try {
       await navigator.clipboard.writeText(txt);
       toast("已复制提示词");
@@ -299,24 +351,41 @@ function buildModal() {
       ta.value = txt;
       document.body.appendChild(ta);
       ta.select();
-      document.execCommand("copy");
+      const ok = document.execCommand("copy");
       document.body.removeChild(ta);
-      toast("已复制提示词");
+      toast(ok ? "已复制提示词" : "复制失败，请手动全选复制", ok);
     }
   });
 
   if (!window.__ypEscBound) {
     window.__ypEscBound = true;
     document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && $("#yp-overlay")) closeModal();
-    });
+      const ov = $("#yp-overlay");
+      if (e.key === "Escape" && ov && isTopOverlay(ov)) {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        closeModal();
+      }
+    }, true);
   }
 }
 
 function closeModal() {
   $("#yp-overlay")?.remove();
+  clearTimeout(searchTimer);
+  searchTimer = null;
+  state._gen = (state._gen || 0) + 1;
+  state._openSeq = (state._openSeq || 0) + 1;
+  state._seq = (state._seq || 0) + 1;
+  state.loading = false;
+  state._loadingGen = -1;
+  state._pendingBottom = false;
   state.node = null;
+  state._pendingNode = null;
   state.selected = null;
+  state.fullLoaded = false;
+  state.fullRaw = "";
+  state.fullClean = "";
 }
 
 function fillSelect(sel, values, current) {
@@ -342,20 +411,21 @@ function tagsForScene(scene) {
   return all.filter((t) => (map[t] || t) === scene);
 }
 
-async function loadFacets() {
-  if (state.facets) return state.facets;
+async function loadFacets(force = false) {
+  if (state.facets && !force) return state.facets;
   const r = await api.fetchApi("/luori_photoset/info");
-  state.facets = await r.json();
-  
-  if (!state.facets.tag_scene || !Object.keys(state.facets.tag_scene).length) {
+  if (!r.ok) throw new Error("HTTP " + r.status);
+  const f = await r.json();
+  if (!f || !Array.isArray(f.scenes) || !Array.isArray(f.tags)) throw new Error("词库信息格式异常");
+  if (!f.tag_scene || !Object.keys(f.tag_scene).length) {
     try {
       const rr = await fetch("/extensions/ComfyUI-Luori-Sunset/yao_tag_scene.json");
-      if (rr.ok) state.facets.tag_scene = await rr.json();
+      if (rr.ok) f.tag_scene = await rr.json();
     } catch (e) {
-      
     }
   }
-  return state.facets;
+  state.facets = f;
+  return f;
 }
 
 
@@ -367,6 +437,7 @@ function cardEl(item) {
   const img = document.createElement("img");
   img.loading = "lazy";
   img.decoding = "async";
+  img.draggable = false;
   img.src = api.apiURL(item.thumb);
   img.alt = "#" + item.i;
   const n = document.createElement("b");
@@ -386,9 +457,17 @@ function cardEl(item) {
 const gridEl = () => $(".yp-grid");
 
 async function reload() {
+  state._gen = (state._gen || 0) + 1;
   state.offset = 0;
   state.total = 0;
   state.selected = null;
+  state.fullLoaded = false;
+  state.fullRaw = "";
+  state.fullClean = "";
+  state.loading = false;
+  state._loadingGen = -1;
+  state._pendingBottom = false;
+  state._failUntil = 0;
   autoFill = 0;
   const grid = gridEl();
   if (grid) grid.innerHTML = "";
@@ -404,43 +483,117 @@ async function reload() {
 let autoFill = 0;
 
 async function loadMore() {
-  if (state.loading) return;
-  if (state.total && state.offset >= state.total) return; 
+  const gen = state._gen || 0;
+  if (state._failUntil && Date.now() < state._failUntil) return;
+  if (state.loading && state._loadingGen === gen) return;
+  if (state.total && state.offset >= state.total) return;
   state.loading = true;
+  state._loadingGen = gen;
+  const startOffset = state.offset;
   const grid = gridEl();
+  let failed = false;
   try {
     const p = new URLSearchParams({
       lib: state.lib, scene: state.scene, tag: state.tag, q: state.q,
-      offset: String(state.offset), limit: String(PAGE),
+      offset: String(startOffset), limit: String(PAGE),
     });
     const r = await api.fetchApi("/luori_photoset/list?" + p.toString());
+    if (gen !== (state._gen || 0)) return;
+    if (!r.ok) throw new Error("HTTP " + r.status);
     const data = await r.json();
+    if (gen !== (state._gen || 0)) return;
     state.total = data.total;
     $(".yp-count").textContent = `共 ${data.total} 条`;
-    if (!data.items.length && state.offset === 0) {
+    if (!data.items.length && startOffset === 0) {
       grid.innerHTML = '<div class="yp-empty">这个筛选下没有内容</div>';
     }
     for (const it of data.items) grid.appendChild(cardEl(it));
-    state.offset += data.items.length;
+    state.offset = startOffset + data.items.length;
+    if (!data.items.length && startOffset > 0) state.offset = state.total;
   } catch (e) {
-    console.error("[提示词库]", e);
-    grid.innerHTML = '<div class="yp-empty">加载失败，检查控制台</div>';
+    failed = true;
+    state._failUntil = Date.now() + 1000;
+    state._pendingBottom = false;
+    if (gen === (state._gen || 0)) {
+      console.error("[提示词库]", e);
+      if (grid && grid.isConnected) {
+        if (grid.querySelectorAll(".yp-card").length === 0) {
+          grid.innerHTML = '<div class="yp-empty">加载失败，请检查网络或稍后重试</div>';
+        } else {
+          toast("加载更多失败，已保留当前列表，请稍后滚动重试", false);
+        }
+      }
+    }
   } finally {
-    state.loading = false;
+    if (state._loadingGen === gen) {
+      state.loading = false;
+      state._loadingGen = -1;
+    }
   }
 
-  
-  if (
-    grid && state.offset < state.total && autoFill < 3 &&
-    grid.scrollHeight <= grid.clientHeight + 8
-  ) {
-    autoFill++;
-    return loadMore();
+  if (!failed && gen === (state._gen || 0)) {
+    if (state._pendingBottom) {
+      state._pendingBottom = false;
+      if (grid && grid.isConnected && state.offset < state.total) return loadMore();
+    }
+    if (grid && grid.isConnected && state.offset < state.total && autoFill < 3 && grid.scrollHeight <= grid.clientHeight + 8) {
+      autoFill++;
+      return loadMore();
+    }
   }
 }
 
+function renderModalPrompt() {
+  const el = $(".yp-prompt");
+  if (!el || !state.selected) return;
+  const clean = widgetOf(state.node, "clean_text")?.value !== false;
+  if (state.fullLoaded) {
+    el.textContent = (clean ? (state.fullClean || state.fullRaw) : state.fullRaw) || "";
+  } else {
+    el.textContent = state.fullRaw ? state.fullRaw + "\n…（摘要预览，完整原文加载失败）" : itemSnippetFallback();
+  }
+}
+
+function itemSnippetFallback() {
+  return state.selected ? (state.selected.snippet || "") + "…" : "";
+}
+
+async function fetchFullPrompt(seq) {
+  const it = state.selected;
+  if (!it) return false;
+  try {
+    const r = await api.fetchApi("/luori_photoset/item?i=" + it.i);
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const d = await r.json();
+    if (seq != null && state._seq !== seq) return false;
+    if (state.selected?.i !== it.i) return false;
+    state.fullRaw = d.prompt || "";
+    state.fullClean = d.prompt_clean || state.fullRaw;
+    state.fullLoaded = true;
+    renderModalPrompt();
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
+async function ensureFullPrompt() {
+  if (!state.selected) return "";
+  const seq = state._seq;
+  const targetI = state.selected.i;
+  if (!state.fullLoaded) await fetchFullPrompt(seq);
+  if (state._seq !== seq || state.selected?.i !== targetI) return null;
+  if (!state.fullLoaded) return "";
+  const clean = widgetOf(state.node, "clean_text")?.value !== false;
+  return (clean ? (state.fullClean || state.fullRaw) : state.fullRaw) || "";
+}
+
 async function selectItem(item, el) {
+  const seq = (state._seq = (state._seq || 0) + 1);
   state.selected = item;
+  state.fullLoaded = false;
+  state.fullRaw = "";
+  state.fullClean = "";
   document.querySelectorAll(".yp-card.on").forEach((n) => n.classList.remove("on"));
   el?.classList.add("on");
 
@@ -448,20 +601,22 @@ async function selectItem(item, el) {
   $(".yp-meta").textContent = `#${item.i} · ${item.scene}/${item.tag || "—"}`;
   $(".yp-prompt").textContent = item.snippet + "…";
 
-  try {
-    const r = await api.fetchApi("/luori_photoset/item?i=" + item.i);
-    const d = await r.json();
-    if (state.selected?.i === item.i) {
-      $(".yp-prompt").textContent = d.prompt_clean || d.prompt;
-    }
-  } catch (e) {
-    
+  const ok = await fetchFullPrompt(seq);
+  if (!ok && state._seq === seq && state.selected?.i === item.i) {
+    state.fullRaw = item.snippet || "";
+    renderModalPrompt();
+    toast("完整提示词加载失败，暂显摘要；点复制会自动重试拉取原文", false);
   }
 }
 
 function useSelected() {
   if (!state.selected || !state.node) return;
   const node = state.node;
+  if (!isNodeAlive(node)) {
+    toast("该节点已不在画布上，请先重新添加节点", false);
+    closeModal();
+    return;
+  }
   const it = state.selected;
   
   setWidget(node, "library", "全部");
@@ -469,10 +624,8 @@ function useSelected() {
   setWidget(node, "index", it.i);
   
   const sc = it.scene;
-  if (sc && sc !== "未分类") {
-    setWidget(node, "scene", sc);
-    setWidget(node, "tag", it.tag || "全部");
-  }
+  setWidget(node, "scene", sc || "全部");
+  setWidget(node, "tag", sc ? (it.tag || "全部") : "全部");
   node.__ypPanel?.sync();
   node.__ypPanel?.setPreview(it.i);
   toast(`已选 #${it.i}，排队后生效`);
@@ -482,13 +635,32 @@ function useSelected() {
 
 
 async function openPicker(node) {
+  if (!isNodeAlive(node)) {
+    toast("该节点已不在画布上，无法打开图库", false);
+    return;
+  }
   injectCSS();
+  clearTimeout(searchTimer);
+  searchTimer = null;
+  const openSeq = (state._openSeq = (state._openSeq || 0) + 1);
+  state._pendingNode = node;
+  let f;
+  try {
+    f = await loadFacets(true);
+  } catch (e) {
+    if (state._pendingNode === node) state._pendingNode = null;
+    toast("写真集词库信息加载失败", false);
+    return;
+  }
+  if (state._openSeq !== openSeq || state._pendingNode !== node) return;
+  state._pendingNode = null;
+  if (!isNodeAlive(node)) return;
   buildModal();
   state.node = node;
   state.q = "";
   $(".yp-search").value = "";
-
-  const f = await loadFacets();
+  const cleanChk = $(".yp-clean-chk");
+  if (cleanChk) cleanChk.checked = widgetOf(node, "clean_text")?.value !== false;
   
   state.lib = "全部";
   const wantTag = widgetOf(node, "tag")?.value || "全部";
@@ -503,7 +675,9 @@ async function openPicker(node) {
   fillSelect($('select[data-k="tag"]'), ["全部", ...tagsForScene(state.scene)], wantTag);
 
   await reload();
-  $(".yp-search").focus();
+  if (state._openSeq !== openSeq || state.node !== node || !isNodeAlive(node)) return;
+  const searchEl = $(".yp-search");
+  if (searchEl && isTopOverlay($("#yp-overlay"))) searchEl.focus();
 }
 
 
@@ -515,7 +689,6 @@ const SCENE_SKIN = {
   "未分类": ["#241634", "#8B2FF7"],
   "18+": ["#3a0d1c", "#FF3366"],
 };
-let PANEL_H = 640; 
 
 function skinOf(scene) {
   return SCENE_SKIN[scene] || ["#241634", "#8B2FF7"];
@@ -537,7 +710,7 @@ function buildNodePanel(node) {
   head.append(mk("span", "dot"), document.createTextNode("写真集"));
   const browse = mk("button", "yp-n-browse", "🖼 图库");
   browse.title = "打开图库逐张挑（自选）";
-  browse.onclick = () => openPicker(node);
+  browse.onclick = (e) => { stopEv(e); openPicker(node); };
   head.append(browse);
 
   const sceneBox = mk("div", "yp-n-grid yp-scenes");
@@ -570,16 +743,30 @@ function buildNodePanel(node) {
   trgSw.title = "关：写了也不拼。开：拼到提示词最前面";
   trgRow.append(trg, trgSw);
 
+  const cleanBtn = mk("button", "yp-n-cleansw");
+  const paintClean = () => {
+    const clean = widgetOf(node, "clean_text")?.value !== false;
+    cleanBtn.classList.toggle("on", clean);
+    cleanBtn.textContent = clean ? "净化水印：开（删文字/字体描述）" : "原样输出：不删字（净化已关）";
+    cleanBtn.title = "点一下切换。开：自动删掉画面水印/logo/文字字体描述；关：原词原样输出";
+  };
+  cleanBtn.onclick = () => {
+    const next = widgetOf(node, "clean_text")?.value === false;
+    setWidget(node, "clean_text", next);
+    paintClean();
+  };
+
   
   const capPrev = mk("div", "yp-n-cap", "当前提示词 · 缩略图");
   const prev = mk("div", "yp-n-prev empty");
   const prevImg = document.createElement("img");
   prevImg.alt = "当前提示词缩略图";
   prevImg.decoding = "async";
-  prevImg.style.display = "none"; 
+  prevImg.draggable = false;
+  prevImg.style.display = "none";
   prev.append(prevImg);
   prev.title = "点一下打开图库换一张";
-  prev.onclick = () => openPicker(node);
+  prev.onclick = (e) => { stopEv(e); openPicker(node); };
 
   wrap.append(
     head,
@@ -592,11 +779,17 @@ function buildNodePanel(node) {
     modeBar,
     mk("div", "yp-n-cap", "触发词 / TRIGGER"),
     trgRow,
+    mk("div", "yp-n-cap", "净化水印开关"),
+    cleanBtn,
     capPrev,
     prev,
   );
 
   let facets = null;
+  let panelH = 640;
+  let currentPreviewIdx = 0;
+  let previewSeq = 0;
+  let refreshSeq = 0;
 
   const chip = (name, n, base, onClick, sub) => {
     const [bg, glow] = skinOf(base);
@@ -618,6 +811,7 @@ function buildNodePanel(node) {
     );
     for (const [name, n] of rows) {
       const b = chip(name, n, name, () => {
+        if ((widgetOf(node, "library")?.value || "全部") !== "全部") setWidget(node, "library", "全部");
         setWidget(node, "scene", name);
         setWidget(node, "tag", "全部");
         paintScenes();
@@ -643,6 +837,7 @@ function buildNodePanel(node) {
     for (const [name, n] of rows) {
       const base = name === "全部" ? sc : facets.tag_scene?.[name] || sc;
       const b = chip(name, n, base, () => {
+        if ((widgetOf(node, "library")?.value || "全部") !== "全部") setWidget(node, "library", "全部");
         setWidget(node, "tag", name);
         if (name !== "全部") {
           const p = facets.tag_scene?.[name];
@@ -659,18 +854,40 @@ function buildNodePanel(node) {
   }
 
   function setPreview(i) {
-    const n = Number(i) || 0;
-    if (!(n > 0)) {
+    const n = Math.trunc(Number(i) || 0);
+    const mySeq = ++previewSeq;
+    const maxN = Number(facets?.total || 0);
+    if (!(n > 0) || (maxN > 0 && n > maxN)) {
+      currentPreviewIdx = 0;
       prev.classList.add("empty");
-      prevImg.removeAttribute("src");
       prevImg.style.display = "none";
+      prevImg.onload = null;
+      prevImg.onerror = null;
+      prevImg.removeAttribute("src");
       return;
     }
-    prev.classList.remove("empty");
     const url = `/luori_photoset/thumb/${String(n).padStart(5, "0")}.webp`;
     const src = api.apiURL(url);
-    if (prevImg.getAttribute("src") !== src) prevImg.src = src;
+    if (prevImg.getAttribute("src") === src && prevImg.style.display !== "none" && !prev.classList.contains("empty") && prevImg.complete && prevImg.naturalWidth > 0) {
+      currentPreviewIdx = n;
+      return;
+    }
+    currentPreviewIdx = n;
+    prev.classList.remove("empty");
     prevImg.style.display = "block";
+    prevImg.onload = () => {
+      if (previewSeq !== mySeq || prevImg.getAttribute("src") !== src) return;
+      prev.classList.remove("empty");
+      prevImg.style.display = "block";
+    };
+    prevImg.onerror = () => {
+      if (previewSeq !== mySeq) return;
+      currentPreviewIdx = 0;
+      prev.classList.add("empty");
+      prevImg.style.display = "none";
+    };
+    if (prevImg.getAttribute("src") === src) prevImg.removeAttribute("src");
+    prevImg.src = src;
   }
 
   function paintMode() {
@@ -702,7 +919,7 @@ function buildNodePanel(node) {
   trg.value = widgetOf(node, "trigger")?.value || "";
   trg.oninput = () => setWidget(node, "trigger", trg.value);
 
-  const SEED_MAX = "18446744073709551615";
+  const SEED_MAX = "9007199254740991";
   const seedStr = () => String(widgetOf(node, "seed")?.value ?? 0);
   const paintSeed = () => { if (document.activeElement !== seedIn) seedIn.value = seedStr(); };
   seedIn.addEventListener("change", () => {
@@ -710,7 +927,7 @@ function buildNodePanel(node) {
     if (!/^\d+$/.test(v)) { seedIn.value = seedStr(); return; }
     if (v.length > SEED_MAX.length || (v.length === SEED_MAX.length && v > SEED_MAX)) {
       seedIn.value = seedStr();
-      toast?.("种子超出范围，已还原");
+      toast("种子超出范围（0 ~ 9007199254740991），已还原", false);
       return;
     }
     setWidget(node, "seed", Number(v));
@@ -780,20 +997,36 @@ function buildNodePanel(node) {
 
   
   
+  function measureReliable() {
+    return !!(wrap.isConnected && wrap.clientWidth >= 200);
+  }
+
+  function measureNaturalH() {
+    if (!measureReliable()) return panelH;
+    const lastEl = wrap.lastElementChild;
+    const naturalH = lastEl ? Math.ceil(lastEl.offsetTop + lastEl.offsetHeight) + 10 : 0;
+    return naturalH > 80 ? naturalH : panelH;
+  }
+
   function relayout(clampW = false, retry = 0) {
     requestAnimationFrame(() => {
+      if (!isNodeAlive(node)) return;
       syncWidth();
-      const h = Math.ceil(wrap.offsetHeight) || 0;
+      if (!measureReliable()) {
+        if (retry < 12) setTimeout(() => relayout(clampW, retry + 1), 120);
+        return;
+      }
+      const h = measureNaturalH();
       if (h < 80) {
         if (retry < 6) setTimeout(() => relayout(clampW, retry + 1), 80);
         return;
       }
-      PANEL_H = h;
+      panelH = h;
       let w = Math.round(node.size?.[0] || 400);
-      if (clampW) w = Math.min(Math.max(w, 400), 460);
+      if (clampW) w = Math.max(w, 400);
       
       const cs = node.computeSize?.();
-      const need = Math.max(Math.ceil(h + 12), Math.ceil((cs && cs[1]) || 0));
+      const need = Math.max(Math.ceil(h + 24), Math.ceil((cs && cs[1]) || 0) + 12);
       const curW = Math.round(node.size?.[0] || 0);
       const curH = Math.round(node.size?.[1] || 0);
       if (Math.abs(curH - need) < 2 && Math.abs(curW - w) < 2) return;
@@ -803,12 +1036,38 @@ function buildNodePanel(node) {
     });
   }
 
+  if (typeof ResizeObserver === "function") {
+    let roTimer = null;
+    const ro = new ResizeObserver(() => {
+      if (!measureReliable()) return;
+      clearTimeout(roTimer);
+      roTimer = setTimeout(() => {
+        if (isNodeAlive(node) && measureReliable()) relayout();
+      }, 120);
+    });
+    try { ro.observe(wrap); } catch (e) { }
+  }
+
+  const paintTrg = () => {
+    if (document.activeElement !== trg) trg.value = String(widgetOf(node, "trigger")?.value ?? "");
+  };
+
   return {
     wrap,
+    paintScenes,
+    paintTags,
     paintMode,
+    paintSeed,
+    paintLock,
+    paintClean,
+    paintTrg,
+    paintTrgSw,
     setPreview,
     relayout,
     syncWidth,
+    getH() {
+      return measureNaturalH() + 12;
+    },
     sync() {
       paintScenes();
       paintTags();
@@ -816,21 +1075,39 @@ function buildNodePanel(node) {
       paintSeed();
       paintLock();
       paintTrgSw();
+      paintClean();
+      paintTrg();
       relayout();
     },
     setInfo() {
-      
     },
-    async refresh() {
-      facets = await loadFacets();
+    async refresh(retry = 0) {
+      const seq = retry === 0 ? ++refreshSeq : refreshSeq;
+      let f;
+      try {
+        f = await loadFacets(true);
+      } catch (e) {
+        console.warn("[写真集] 词库信息加载失败，稍后重试：", e);
+        if (seq === refreshSeq && retry < 5 && isNodeAlive(node)) {
+          setTimeout(() => {
+            if (seq === refreshSeq && isNodeAlive(node)) node.__ypPanel?.refresh(retry + 1);
+          }, 1200 * (retry + 1));
+        }
+        return;
+      }
+      if (seq !== refreshSeq) return;
+      facets = f;
       paintScenes();
       paintTags();
       paintMode();
-      trg.value = widgetOf(node, "trigger")?.value || trg.value;
+      paintTrg();
       paintSeed();
       paintLock();
       paintTrgSw();
-      relayout(true); 
+      paintClean();
+      const idx = Number(widgetOf(node, "index")?.value || 0);
+      if (idx > 0) setPreview(idx);
+      relayout(true);
     },
   };
 }
@@ -964,6 +1241,27 @@ app.registerExtension({
 
       const panel = buildNodePanel(node);
       node.__ypPanel = panel;
+      const syncByWidget = {
+        library: () => panel.sync(),
+        scene: () => { panel.paintScenes(); panel.paintTags(); panel.paintMode(); panel.relayout(); },
+        tag: () => { panel.paintScenes(); panel.paintTags(); panel.paintMode(); panel.relayout(); },
+        mode: () => panel.paintMode(),
+        index: () => { panel.paintMode(); panel.setPreview(Number(widgetOf(node, "index")?.value || 0)); },
+        clean_text: () => panel.paintClean(),
+        trigger: () => panel.paintTrg(),
+        trigger_on: () => panel.paintTrgSw(),
+        seed: () => panel.paintSeed(),
+        control_after_generate: () => panel.paintLock(),
+      };
+      for (const [name, fn] of Object.entries(syncByWidget)) {
+        const w = widgetOf(node, name);
+        if (!w) continue;
+        const prevCb = w.callback;
+        w.callback = function (value, ...rest) {
+          try { prevCb?.apply(this, [value, ...rest]); } catch (e) { }
+          try { fn(); } catch (e) { }
+        };
+      }
       if (typeof node.addDOMWidget === "function") {
         
         const dw = node.addDOMWidget("yp_panel", "yp_panel", panel.wrap);
@@ -972,20 +1270,38 @@ app.registerExtension({
         
         
         dw.width = Math.round(node.size?.[0] || 400);
-        dw.computeSize = () => { dw.width = Math.round(node.size?.[0] || 400); return [dw.width, PANEL_H]; };
+        dw.computeSize = () => { dw.width = Math.round(node.size?.[0] || 400); return [dw.width, panel.getH()]; };
+        dw.computeLayoutSize = () => ({ minHeight: panel.getH(), maxHeight: panel.getH(), minWidth: 200 });
       } else {
         node.addWidget("button", "🖼 浏览提示词库", null, () => openPicker(node));
       }
 
       
+      const prevExecuted = node.onExecuted;
       node.onExecuted = function (message) {
-        const idx = message?.index?.[0];
-        if (typeof idx === "number") {
-          setWidget(node, "index", idx);
+        try { prevExecuted?.call(this, message); } catch (_) { }
+        const rawIdx = message?.index;
+        const idx = Array.isArray(rawIdx) ? rawIdx[0] : rawIdx;
+        if (typeof idx === "number" && idx > 0) {
+          const iw = widgetOf(node, "index");
+          if (iw) iw.value = idx;
           panel.setPreview(idx);
         }
         panel.paintMode();
-        try { panel.sync(); } catch (_) { }
+        panel.paintSeed();
+        panel.paintLock();
+        try { panel.relayout(); } catch (_) { }
+      };
+
+      const prevRemoved = node.onRemoved;
+      node.onRemoved = function () {
+        try { prevRemoved?.apply(this, arguments); } catch (e) { }
+        try {
+          if (state.node === node || state._pendingNode === node) {
+            closeModal();
+            state._pendingNode = null;
+          }
+        } catch (e) { }
       };
 
       const onConfigure = node.onConfigure;
