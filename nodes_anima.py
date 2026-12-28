@@ -46,7 +46,7 @@ class LuoriAnimaNode:
     CATEGORY = "落日/ANIMA"
     FUNCTION = "run"
     OUTPUT_NODE = True
-    DESCRIPTION = "ANIMA-6步提示词灵感库（1444 条带缩略图）：随机或自选，提示词默认一字不改、一行不拆。"
+    DESCRIPTION = "ANIMA-6步提示词灵感库（2150 条带缩略图）：随机或自选，提示词默认一字不改、一行不拆。"
 
     RETURN_TYPES = ("STRING",)
     RETURN_NAMES = ("提示词",)
@@ -63,7 +63,7 @@ class LuoriAnimaNode:
             print(f"[落日-ANIMA灵感库] INPUT_TYPES 读取最新词库失败，沿用启动缓存：{e}")
         return {
             "required": {
-                "library": (libs, {"default": "全部", "tooltip": "来源库（对应三个 HTML 文件）"}),
+                "library": (libs, {"default": "全部", "tooltip": "来源库（对应来源 HTML 文件）"}),
                 "tag": (tags, {"default": "全部", "tooltip": "特征标签（按发色、特征、服装筛选）"}),
                 "mode": (["随机", "自选"], {"default": "随机"}),
                 "seed": ("INT", {
@@ -72,7 +72,7 @@ class LuoriAnimaNode:
                 }),
                 "index": ("INT", {
                     "default": 1, "min": 1, "max": total, "step": 1,
-                    "tooltip": "自选模式下的编号（1-1444）；随机模式运行后回写抽中的编号",
+                    "tooltip": f"自选模式下的编号（1-{total}）；随机模式运行后回写抽中的编号",
                 }),
                 "clean_text": ("BOOLEAN", {
                     "default": False, "label_on": "净化水印", "label_off": "原样输出",

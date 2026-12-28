@@ -7,7 +7,7 @@ import time
 from .yao_library import sanitize
 
 DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "anima")
-LIB_ORDER = ["竖图719", "横图200", "海报525"]
+LIB_ORDER = ["竖图719", "横图200", "海报525", "横图251", "横图455"]
 
 
 class AnimaLibrary:
