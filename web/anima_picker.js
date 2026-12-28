@@ -696,6 +696,7 @@ function buildNodePanel(node) {
       b.onclick = () => {
         setWidget(node, "library", name);
         paintLibs();
+        paintTags();
         paintMode();
         relayout();
       };
@@ -703,17 +704,28 @@ function buildNodePanel(node) {
     }
   }
 
+  function currentLibTagMap() {
+    if (!facets) return null;
+    const lb = widgetOf(node, "library")?.value || "全部";
+    if (lb === "全部") return { total: facets.total || 0, counts: facets.tag_counts || {} };
+    const lc = facets.lib_tag_counts?.[lb];
+    if (!lc) return { total: facets.total || 0, counts: facets.tag_counts || {}, fallback: true };
+    return { total: facets.lib_counts?.[lb] || 0, counts: lc };
+  }
+
   function paintTags() {
     if (!facets) return;
     const cur = widgetOf(node, "tag")?.value || "全部";
+    const lb = widgetOf(node, "library")?.value || "全部";
+    const info = currentLibTagMap();
     tagBox.innerHTML = "";
-    const rows = [["全部", facets.total || 0]].concat(
-      (facets.tags || []).map((t) => [t, facets.tag_counts?.[t] || 0]),
+    const rows = [["全部", info.total]].concat(
+      (facets.tags || []).map((t) => [t, info.counts[t] || 0]),
     );
     for (const [name, count] of rows) {
       const b = mk("button", "ap-tag");
       b.append(mk("b", null, name), mk("i", null, String(count)));
-      b.title = `${name}（${count} 条）`;
+      b.title = lb === "全部" ? `${name}（全库 ${count} 条）` : `${lb} · ${name}（${count} 条）`;
       if (name === cur) b.classList.add("on");
       b.onclick = () => {
         setWidget(node, "tag", name);
@@ -730,11 +742,18 @@ function buildNodePanel(node) {
     const lb = widgetOf(node, "library")?.value || "全部";
     const tg = widgetOf(node, "tag")?.value || "全部";
     const scope = tg !== "全部" ? `${lb}·${tg}` : lb;
+    let poolN = null;
+    if (facets) {
+      const info = currentLibTagMap();
+      if (!info.fallback) poolN = tg === "全部" ? info.total : (info.counts[tg] || 0);
+    }
     const picked = m === "自选";
     mRand.classList.toggle("on", !picked);
     mPick.classList.toggle("on", picked);
-    mRand.textContent = `∞ 随机 · ${scope}`;
-    mRand.title = `随机范围：${scope}（同一个 seed 抽同一条）`;
+    mRand.textContent = poolN === null ? `∞ 随机 · ${scope}` : (poolN === 0 ? "⚠ 0 条（将回退全库）" : `∞ 随机（${poolN} 条）`);
+    mRand.title = poolN === 0
+      ? `当前范围「${scope}」内没有匹配词条，运行时回退全库 ${facets?.total || 0} 条随机抽取`
+      : `随机范围：${scope}${poolN !== null ? `，共 ${poolN} 条` : ""}（同一个 seed 抽同一条）`;
     mPick.textContent = `📌 自选 #${idx}`;
     if (picked && Number(idx) > 0) setPreview(idx);
   }
@@ -1027,7 +1046,7 @@ app.registerExtension({
       const panel = buildNodePanel(node);
       node.__apPanel = panel;
       const syncByWidget = {
-        library: () => { panel.paintLibs(); panel.paintMode(); panel.relayout(); },
+        library: () => { panel.paintLibs(); panel.paintTags(); panel.paintMode(); panel.relayout(); },
         tag: () => { panel.paintTags(); panel.paintMode(); },
         mode: () => panel.paintMode(),
         index: () => { panel.paintMode(); panel.setPreview(Number(widgetOf(node, "index")?.value || 0)); },

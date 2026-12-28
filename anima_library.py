@@ -92,15 +92,18 @@ class AnimaLibrary:
                 tags = []
                 tag_counts = {}
                 lib_counts = {}
+                lib_tag_counts = {}
                 for m in self._snap[0]:
                     lb = m["lib"]
                     if lb not in libs:
                         libs.append(lb)
                     lib_counts[lb] = lib_counts.get(lb, 0) + 1
+                    lc = lib_tag_counts.setdefault(lb, {})
                     for t in m.get("tags", []):
                         if t not in tags:
                             tags.append(t)
                         tag_counts[t] = tag_counts.get(t, 0) + 1
+                        lc[t] = lc.get(t, 0) + 1
                 libs.sort(key=lambda x: LIB_ORDER.index(x) if x in LIB_ORDER else 99)
                 tags.sort(key=lambda t: (-tag_counts.get(t, 0), t))
                 self._facets_cache = {
@@ -108,6 +111,7 @@ class AnimaLibrary:
                     "tags": tags,
                     "lib_counts": lib_counts,
                     "tag_counts": tag_counts,
+                    "lib_tag_counts": lib_tag_counts,
                     "total": len(self._snap[0]),
                 }
             c = self._facets_cache
@@ -116,6 +120,7 @@ class AnimaLibrary:
                 "tags": list(c["tags"]),
                 "lib_counts": dict(c["lib_counts"]),
                 "tag_counts": dict(c["tag_counts"]),
+                "lib_tag_counts": {k: dict(v) for k, v in c["lib_tag_counts"].items()},
                 "total": c["total"],
             }
 
