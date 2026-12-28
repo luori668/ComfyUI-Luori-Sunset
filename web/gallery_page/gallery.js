@@ -269,6 +269,17 @@ function applyDetailBlur() {
 }
 
 function renderCards() {
+  const gp = document.querySelector(".grid-pane");
+  const st = gp ? gp.scrollTop : 0;
+  const sl = gp ? gp.scrollLeft : 0;
+  renderCardsInner();
+  if (gp) {
+    gp.scrollTop = st;
+    gp.scrollLeft = sl;
+  }
+}
+
+function renderCardsInner() {
   const grid = $("grid");
   if (!state.items.length) {
     grid.innerHTML = "";
@@ -830,6 +841,9 @@ async function openDetail(id) {
     });
     renderStageTable();
     renderDetailImage(0);
+    const dp = $("detailPane");
+    dp.scrollTop = 0;
+    dp.scrollLeft = 0;
     return true;
   } catch (e) {
     toast("读取详情失败：" + e.message);
