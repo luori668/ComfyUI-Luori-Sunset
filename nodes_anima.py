@@ -46,7 +46,7 @@ class LuoriAnimaNode:
     CATEGORY = "落日/ANIMA"
     FUNCTION = "run"
     OUTPUT_NODE = True
-    DESCRIPTION = "ANIMA-6步提示词灵感库（2150 条带缩略图）：随机或自选，提示词默认一字不改、一行不拆。"
+    DESCRIPTION = "ANIMA-6步提示词灵感库（5150 条带缩略图）：随机或自选，提示词默认一字不改、一行不拆。"
 
     RETURN_TYPES = ("STRING",)
     RETURN_NAMES = ("提示词",)

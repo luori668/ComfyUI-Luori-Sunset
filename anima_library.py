@@ -7,7 +7,24 @@ import time
 from .yao_library import sanitize
 
 DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "anima")
-LIB_ORDER = ["竖图719", "横图200", "海报525", "横图251", "横图455"]
+LIB_ORDER = ["乾·竖图719", "坤·横图200", "震·海报525", "巽·横图251", "坎·横图455", "离·横图1000", "艮·横图1000", "兑·横图1000"]
+LIB_ALIASES = {
+    "竖图719": "乾·竖图719",
+    "横图200": "坤·横图200",
+    "海报525": "震·海报525",
+    "横图251": "巽·横图251",
+    "横图455": "坎·横图455",
+    "横图甲": "离·横图1000",
+    "横图乙": "艮·横图1000",
+    "横图丙": "兑·横图1000",
+    "横图1000-1": "离·横图1000",
+    "横图1000-2": "艮·横图1000",
+    "横图1000-3": "兑·横图1000",
+}
+
+
+def resolve_lib(lib):
+    return LIB_ALIASES.get(lib, lib)
 
 
 class AnimaLibrary:
@@ -125,6 +142,7 @@ class AnimaLibrary:
             }
 
     def query(self, lib="全部", tag="全部", q="", snap=None):
+        lib = resolve_lib(lib)
         meta, _, lower = (snap or self._get())[:3]
         q = (q or "").strip().lower()
         out = []

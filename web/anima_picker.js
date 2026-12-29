@@ -39,9 +39,23 @@ function widgetOf(node, name) {
   return (node?.widgets || []).find((w) => w.name === name);
 }
 
+const LIB_ALIAS = {
+  "竖图719": "乾·竖图719", "横图200": "坤·横图200", "海报525": "震·海报525",
+  "横图251": "巽·横图251", "横图455": "坎·横图455",
+  "横图甲": "离·横图1000", "横图乙": "艮·横图1000", "横图丙": "兑·横图1000",
+  "横图1000-1": "离·横图1000", "横图1000-2": "艮·横图1000", "横图1000-3": "兑·横图1000",
+};
+const LIB_TIP_EXTRA = {
+  "离·横图1000": "（原图 001-1000 段）",
+  "艮·横图1000": "（原图 1001-2000 段）",
+  "兑·横图1000": "（原图 2001-3000 段）",
+};
+function normLib(v) { return LIB_ALIAS[v] || v || "全部"; }
+
 function setWidget(node, name, value) {
   const w = widgetOf(node, name);
   if (!w) return;
+  if (name === "library") value = normLib(value);
   w.value = value;
   try { w.callback?.(value, app.canvas, node); } catch (e) { }
   node.setDirtyCanvas?.(true, true);
@@ -542,7 +556,7 @@ async function openPicker(node) {
   $(".ap-search").value = "";
 
   const f = state.facets;
-  const curLib = widgetOf(node, "library")?.value || "全部";
+  const curLib = normLib(widgetOf(node, "library")?.value);
   const curTag = widgetOf(node, "tag")?.value || "全部";
   fillSelect($('select[data-k="lib"]'), ["全部", ...(f.libs || [])], curLib);
   fillSelect($('select[data-k="tag"]'), ["全部", ...(f.tags || [])], curTag);
@@ -684,14 +698,14 @@ function buildNodePanel(node) {
 
   function paintLibs() {
     if (!facets) return;
-    const cur = widgetOf(node, "library")?.value || "全部";
+    const cur = normLib(widgetOf(node, "library")?.value);
     libBox.innerHTML = "";
     const rows = [["全部", facets.total || 0]].concat(
       (facets.libs || []).map((s) => [s, facets.lib_counts?.[s] || 0]),
     );
     for (const [name, count] of rows) {
-      const b = mk("button", "ap-lib", `${name} (${count})`);
-      b.title = name;
+      const b = mk("button", "ap-lib", name);
+      b.title = name + (LIB_TIP_EXTRA[name] || "") + " · 共 " + count + " 条";
       if (name === cur) b.classList.add("on");
       b.onclick = () => {
         setWidget(node, "library", name);
@@ -706,7 +720,7 @@ function buildNodePanel(node) {
 
   function currentLibTagMap() {
     if (!facets) return null;
-    const lb = widgetOf(node, "library")?.value || "全部";
+    const lb = normLib(widgetOf(node, "library")?.value);
     if (lb === "全部") return { total: facets.total || 0, counts: facets.tag_counts || {} };
     const lc = facets.lib_tag_counts?.[lb];
     if (!lc) return { total: facets.total || 0, counts: facets.tag_counts || {}, fallback: true };
@@ -716,7 +730,7 @@ function buildNodePanel(node) {
   function paintTags() {
     if (!facets) return;
     const cur = widgetOf(node, "tag")?.value || "全部";
-    const lb = widgetOf(node, "library")?.value || "全部";
+    const lb = normLib(widgetOf(node, "library")?.value);
     const info = currentLibTagMap();
     tagBox.innerHTML = "";
     const rows = [["全部", info.total]].concat(
@@ -739,7 +753,7 @@ function buildNodePanel(node) {
   function paintMode() {
     const m = widgetOf(node, "mode")?.value || "随机";
     const idx = widgetOf(node, "index")?.value || 1;
-    const lb = widgetOf(node, "library")?.value || "全部";
+    const lb = normLib(widgetOf(node, "library")?.value);
     const tg = widgetOf(node, "tag")?.value || "全部";
     const scope = tg !== "全部" ? `${lb}·${tg}` : lb;
     let poolN = null;
