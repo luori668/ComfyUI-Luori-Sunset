@@ -1123,6 +1123,8 @@ app.registerExtension({
       const onConfigure = node.onConfigure;
       node.onConfigure = function () {
         const rr = onConfigure ? onConfigure.apply(this, arguments) : undefined;
+        const lw = widgetOf(node, "library");
+        if (lw && lw.value) lw.value = normLib(lw.value);
         setTimeout(() => panel.refresh(), 0);
         return rr;
       };

@@ -9,7 +9,7 @@ Copyright (C) 2026 luori668 | SPDX-License-Identifier: GPL-3.0-or-later | https:
 import random
 import re
 
-from .anima_library import LIB
+from .anima_library import LIB, LIB_ALIASES
 
 NODE_NAME = "LuoriAnimaNode"
 
@@ -68,6 +68,7 @@ class LuoriAnimaNode:
             total = max(1, int(f["total"]))
         except Exception as e:
             print(f"[落日-ANIMA灵感库] INPUT_TYPES 读取最新词库失败，沿用启动缓存：{e}")
+        libs = list(libs) + [k for k in LIB_ALIASES if k not in libs]
         return {
             "required": {
                 "library": (libs, {"default": "全部", "tooltip": "来源库（对应来源 HTML 文件）"}),
