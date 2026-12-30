@@ -348,7 +348,7 @@ class PromptLibrary:
                             tags.append(t)
                         tag_counts[t] = tag_counts.get(t, 0) + 1
                         tag_scene.setdefault(t, sc)
-                scene_order = ["室内", "室外", "棚拍", "未分类"]
+                scene_order = ["室内", "室外", "棚拍", "私房诱惑", "18+", "未分类"]
                 scenes.sort(key=lambda x: scene_order.index(x) if x in scene_order else 99)
                 tags.sort(key=lambda t: (-tag_counts.get(t, 0), t))
                 self._facets_cache = {

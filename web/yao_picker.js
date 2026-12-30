@@ -684,6 +684,7 @@ async function openPicker(node) {
 
 const SCENE_SKIN = {
   "室内": ["#3a1530", "#FF2E93"],
+  "私房诱惑": ["#2a1426", "#FF5C8A"],
   "室外": ["#0d2e38", "#22D3EE"],
   "棚拍": ["#3a1a10", "#FF8A3D"],
   "未分类": ["#241634", "#8B2FF7"],

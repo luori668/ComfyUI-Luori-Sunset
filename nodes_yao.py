@@ -65,7 +65,7 @@ class LuoriPhotosetNode:
         return {
             "required": {
                 "library": (libs, {"default": "全部", "tooltip": "来源库"}),
-                "scene": (scenes, {"default": "全部", "tooltip": "室内 / 室外 / 棚拍"}),
+                "scene": (scenes, {"default": "全部", "tooltip": "室内 / 室外 / 棚拍 / 私房诱惑 / 18+"}),
                 "tag": (tags, {"default": "全部", "tooltip": "细分场景"}),
                 "mode": (["随机", "自选"], {"default": "随机"}),
                 "seed": ("INT", {
