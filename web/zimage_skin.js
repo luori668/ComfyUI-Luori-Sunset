@@ -1332,7 +1332,7 @@ function buildDrawerPanel(node) {
   const supN = el("span", "zs-n", "—");
   mega.appendChild(supN);
   mega.__wname = "超强模式";
-  mega.title = "超强模式：从 5501 条专属词库抽\n和下面每个分类互斥 —— 点它会关掉已选的分类";
+  mega.title = "超强模式：从 16580 条专属词库抽\n和下面每个分类互斥 —— 点它会关掉已选的分类";
   const paintMega = () => mega.classList.toggle("on", !!readW(node, "超强模式", false));
   mega.addEventListener("click", () => {
     pick("超强模式");

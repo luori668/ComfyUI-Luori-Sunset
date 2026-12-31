@@ -241,7 +241,7 @@ const PART_TOTAL = PART_SIZES.reduce((a, b) => a + b, 0);
 
 
 const HZ1_SIZE = 23317;
-const CN_SIZE = 5501;
+const CN_SIZE = 16580;
 const NSFW_SIZE = 1663;
 const HZ2_SIZE = 391;
 const SFW_SIZE = 2462;
