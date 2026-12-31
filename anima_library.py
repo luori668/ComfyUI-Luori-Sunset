@@ -11,7 +11,7 @@ import os
 import threading
 import time
 
-from .yao_library import sanitize
+from .photoset_library import sanitize
 
 DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "anima")
 LIB_ORDER = ["乾·竖图719", "坤·横图300", "震·海报525", "巽·横图251", "坎·横图455", "离·横图1000", "艮·横图1000", "兑·横图1000"]

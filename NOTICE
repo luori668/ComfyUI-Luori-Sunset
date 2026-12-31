@@ -23,25 +23,29 @@ SPDX-License-Identifier: GPL-3.0-or-later
   nodes_zimage.py          Z-image 抽取器与回显
   promptlib.py             词库加载与缓存
   gallery_web.py           图库网页后端与路由
-  yao_library.py           写真集词库后端与检索
-  nodes_yao.py             写真集节点
+  photoset_library.py      写真集词库后端与检索
+  nodes_photoset.py        写真集节点
   anima_library.py         ANIMA 词库后端与检索
   nodes_anima.py           ANIMA 灵感库节点
+  cc_library.py            CC 词库后端与检索
+  nodes_cc.py              CC 灵感库节点
   web/krea2_skin.js        词图库主界面与工具栏
   web/zimage_skin.js       前端皮肤
   web/gallery_saver.js     存档前端桥
   web/gallery_saver_skin.js 存档节点皮肤
-  web/yao_picker.js        写真集前端面板与弹窗
+  web/photoset_picker.js   写真集前端面板与弹窗
   web/anima_picker.js      ANIMA 前端面板与弹窗
+  web/cc_picker.js         CC 前端面板与弹窗
   web/gallery_page/        落日图库页面（index.html / gallery.css / gallery.js）
-  data/                    全部词库数据文件与缩略图（krea2 / lr / shared / zimage / yao / anima），
-                           含 data/lr/ 下 9 个 JSON 及 data/yao/、data/anima/ 下的 prompts.jsonl、meta.json、thumbs/，
-                           均为 luori668 私人所有
+  data/                    全部词库数据文件与缩略图（krea2 / lr / shared / zimage / photoset / anima / cc），
+                           含 data/lr/ 下 9 个 JSON 及 data/photoset/、data/anima/、data/cc/ 下的 prompts.jsonl、meta.json、thumbs/；
+                           其中 data/cc/ 整理自 CivitAI 公开作品提示词（@xiarimu、@leicasennheiser、@SHM_AI、@cloudseaside、@Akusam、@haotian236），
+                           缩略图版权归原作者，整理与编排成果归 luori668；其余词库均为 luori668 私人所有
   README.md / pyproject.toml / LICENSE / NOTICE
 
-data/ 下全部词库数据文件（JSON / JSONL，含 data/lr/ 下 9 个文件）均为 luori668
-私人所有，与第三节所列两个第三方项目无关，不存在其他词库素材来源、
-共同权利人或授权链例外；
+data/ 下词库数据文件（JSON / JSONL，含 data/lr/ 下 9 个文件）除上文已注明
+公开来源与署名作者的 data/cc/ 外，均为 luori668 私人所有，与第三节所列
+两个第三方项目无关，不存在其他第三方词库素材来源、共同权利人或授权链例外；
 一并纳入 GPL-3.0-or-later 授权范围，受本文件第 2 节所列 GPL 第 7 条
 附加条款约束。词条多为短句与数据，依法律不强主张单条词条的著作权；
 本 NOTICE 主张的是词库文件的选择、编排与清洗所形成的整理成果。
@@ -53,7 +57,7 @@ data/ 下全部词库数据文件（JSON / JSONL，含 data/lr/ 下 9 个文件�
 Pursuant to Section 7 of the GNU General Public License version 3,
 the following additional terms apply to all material in this repository
 that is owned solely by luori668, including every dictionary JSON or JSONL file
-and data directory under data/ (including data/lr/, data/yao/ and data/anima/), except for the
+and data directory under data/ (including data/lr/, data/photoset/, data/anima/ and data/cc/, the last compiled from public CivitAI prompts with original authors credited), except for the
 two third-party code components expressly listed in section three
 together with their authors and repository addresses. All dictionary
 JSON files under data/ are owned solely by luori668 and are not part

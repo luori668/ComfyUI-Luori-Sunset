@@ -16,8 +16,9 @@ from .nodes_lr import SunsetLRPromptBuilder
 from . import k2_gallery
 from . import gallery_web
 from .nodes_gallery_save import LuoriGallerySaver
-from .nodes_yao import LuoriPhotosetNode
+from .nodes_photoset import LuoriPhotosetNode
 from .nodes_anima import LuoriAnimaNode
+from .nodes_cc import LuoriCCNode
 
 __version__ = "1.2.0"
 
@@ -31,18 +32,20 @@ NODE_CLASS_MAPPINGS = {
     "LuoriGallerySaver": LuoriGallerySaver,
     "LuoriPhotosetNode": LuoriPhotosetNode,
     "LuoriAnimaNode": LuoriAnimaNode,
+    "LuoriCCNode": LuoriCCNode,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
-    "Krea2PromptPicker": "✨落日-最强-文生图",
-    "ZImagePromptGeneratorNode": "✨ 落日-倾向摄影提示词-搭配",
-    "ZImagePromptLoaderNode": "✨ 落日-文生图",
-    "ZImageFashionPresetLoaderNode": "👗 落日-穿搭预设选择",
-    "SunsetNSPromptSelector": "✨落日-19+提示词自选-搭配",
-    "SunsetLRPromptBuilder": "✨ 落日-权威摄影-提示词自选搭配",
+    "Krea2PromptPicker": "✨落日-进阶文生图",
+    "ZImagePromptGeneratorNode": "✨ 落日-摄影选择",
+    "ZImagePromptLoaderNode": "✨ 落日-常规文生图",
+    "ZImageFashionPresetLoaderNode": "👗 落日-穿搭预设",
+    "SunsetNSPromptSelector": "✨落日-视频和文生图选择",
+    "SunsetLRPromptBuilder": "✨ 落日-权威摄影选择",
     "LuoriGallerySaver": "✨落日-词图库存档",
-    "LuoriPhotosetNode": "✨落日-写真集",
+    "LuoriPhotosetNode": "✨落日-写真灵感库",
     "LuoriAnimaNode": "✨落日-ANIMA灵感库",
+    "LuoriCCNode": "✨落日-CC灵感库",
 }
 
 WEB_DIRECTORY = "./web"
@@ -57,19 +60,19 @@ try:
     from aiohttp import web
     from server import PromptServer
 
-    from .yao_library import DATA_DIR as YAO_DATA_DIR, LIB as YAO_LIB
+    from .photoset_library import DATA_DIR as PHOTOSET_DATA_DIR, LIB as PHOTOSET_LIB
 
     _routes = PromptServer.instance.routes
 
     @_routes.get("/luori_photoset/info")
     async def _yao_info(request):
         import asyncio
-        return web.json_response(await asyncio.to_thread(YAO_LIB.facets))
+        return web.json_response(await asyncio.to_thread(PHOTOSET_LIB.facets))
 
     @_routes.get("/luori_photoset/reload")
     async def _yao_reload(request):
         import asyncio
-        n = await asyncio.to_thread(YAO_LIB.reload)
+        n = await asyncio.to_thread(PHOTOSET_LIB.reload)
         return web.json_response({"total": n})
 
     @_routes.get("/luori_photoset/list")
@@ -84,20 +87,20 @@ try:
                 limit = min(200, max(1, int(q.get("limit", 60))))
             except (ValueError, TypeError):
                 offset, limit = 0, 60
-            snap = YAO_LIB.snapshot()
-            pool = YAO_LIB.query(
+            snap = PHOTOSET_LIB.snapshot()
+            pool = PHOTOSET_LIB.query(
                 q.get("lib") or "全部", q.get("scene") or "全部",
                 q.get("tag") or "全部", q.get("q", ""), snap=snap,
             )
             items = []
             for k in pool[offset:offset + limit]:
-                m = YAO_LIB.meta(k, snap=snap)
+                m = PHOTOSET_LIB.meta(k, snap=snap)
                 items.append({
                     "i": m["i"],
                     "scene": m["scene"],
                     "tag": m["tag"],
                     "thumb": f"/luori_photoset/thumb/{m['i']:05d}.webp",
-                    "snippet": YAO_LIB.prompt(k, clean=True, snap=snap)[:200],
+                    "snippet": PHOTOSET_LIB.prompt(k, clean=True, snap=snap)[:200],
                 })
             return {"total": len(pool), "items": items}
 
@@ -114,15 +117,15 @@ try:
                 i = int(raw_i)
             except (ValueError, TypeError):
                 i = 0
-            snap = YAO_LIB.snapshot()
+            snap = PHOTOSET_LIB.snapshot()
             if not (1 <= i <= len(snap[0])):
                 return 404, {"error": "编号越界"}
             k = i - 1
-            m = YAO_LIB.meta(k, snap=snap)
+            m = PHOTOSET_LIB.meta(k, snap=snap)
             return 200, {
                 "i": m["i"], "scene": m["scene"], "tag": m["tag"],
-                "prompt": YAO_LIB.prompt(k, clean=False, snap=snap),
-                "prompt_clean": YAO_LIB.prompt(k, clean=True, snap=snap),
+                "prompt": PHOTOSET_LIB.prompt(k, clean=False, snap=snap),
+                "prompt_clean": PHOTOSET_LIB.prompt(k, clean=True, snap=snap),
             }
 
         status, payload = await asyncio.to_thread(_build)
@@ -133,7 +136,7 @@ try:
         name = request.match_info["name"]
         if not name.endswith(".webp") or "/" in name or "\\" in name:
             raise web.HTTPNotFound()
-        path = os.path.join(YAO_DATA_DIR, "thumbs", name)
+        path = os.path.join(PHOTOSET_DATA_DIR, "thumbs", name)
         if not os.path.isfile(path):
             raise web.HTTPNotFound()
         return web.FileResponse(path)
@@ -218,6 +221,102 @@ try:
 
 except Exception as _exc:
     print("[落日-ANIMA灵感库] HTTP 接口未注册：%s" % _exc)
+
+try:
+    import os as _cc_os
+    import re as _cc_re
+    from aiohttp import web as _cc_web
+    from server import PromptServer as _CcPromptServer
+
+    from .cc_library import LIB as CC_LIB, DATA_DIR as CC_DATA_DIR
+
+    _cc_routes = _CcPromptServer.instance.routes
+
+    @_cc_routes.get("/luori_cc/info")
+    async def _cc_info(request):
+        import asyncio
+        return _cc_web.json_response(await asyncio.to_thread(CC_LIB.facets))
+
+    @_cc_routes.get("/luori_cc/reload")
+    async def _cc_reload(request):
+        import asyncio
+        n = await asyncio.to_thread(CC_LIB.reload)
+        return _cc_web.json_response({"total": n})
+
+    @_cc_routes.get("/luori_cc/list")
+    async def _cc_list(request):
+        import asyncio
+
+        q = request.rel_url.query
+
+        def _build():
+            try:
+                offset = max(0, int(q.get("offset", 0)))
+                limit = min(200, max(1, int(q.get("limit", 60))))
+            except (ValueError, TypeError):
+                offset, limit = 0, 60
+            snap = CC_LIB.snapshot()
+            pool = CC_LIB.query(
+                q.get("lib") or "全部", q.get("level") or "全部", q.get("q", ""), snap=snap,
+            )
+            items = []
+            for k in pool[offset:offset + limit]:
+                m = CC_LIB.meta(k, snap=snap)
+                items.append({
+                    "i": m["i"],
+                    "lib": m["lib"],
+                    "level": m.get("level", "None"),
+                    "model": m.get("model", ""),
+                    "w": m.get("w", 0),
+                    "h": m.get("h", 0),
+                    "thumb": f"/luori_cc/thumb/{m['i']:05d}.webp",
+                    "snippet": CC_LIB.prompt(k, snap=snap)[:240],
+                })
+            return {"total": len(pool), "items": items}
+
+        return _cc_web.json_response(await asyncio.to_thread(_build))
+
+    @_cc_routes.get("/luori_cc/item")
+    async def _cc_item(request):
+        import asyncio
+
+        raw_i = request.rel_url.query.get("i", "0")
+
+        def _build():
+            try:
+                i = int(raw_i)
+            except (ValueError, TypeError):
+                i = 0
+            snap = CC_LIB.snapshot()
+            if not (1 <= i <= len(snap[0])):
+                return 404, {"error": "编号越界"}
+            k = i - 1
+            m = CC_LIB.meta(k, snap=snap)
+            return 200, {
+                "i": m["i"],
+                "lib": m["lib"],
+                "level": m.get("level", "None"),
+                "model": m.get("model", ""),
+                "w": m.get("w", 0),
+                "h": m.get("h", 0),
+                "prompt": CC_LIB.prompt(k, snap=snap),
+            }
+
+        status, payload = await asyncio.to_thread(_build)
+        return _cc_web.json_response(payload, status=status)
+
+    @_cc_routes.get("/luori_cc/thumb/{name}")
+    async def _cc_thumb(request):
+        name = request.match_info["name"]
+        if not _cc_re.fullmatch(r"\d{5}\.webp", name):
+            raise _cc_web.HTTPNotFound()
+        path = _cc_os.path.join(CC_DATA_DIR, "thumbs", name)
+        if not _cc_os.path.isfile(path):
+            raise _cc_web.HTTPNotFound()
+        return _cc_web.FileResponse(path, headers={"Content-Type": "image/webp", "Cache-Control": "no-cache"})
+
+except Exception as _exc:
+    print("[落日-CC灵感库] HTTP 接口未注册：%s" % _exc)
 
 __all__ = [
     "NODE_CLASS_MAPPINGS",

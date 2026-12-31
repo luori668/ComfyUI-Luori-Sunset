@@ -6948,7 +6948,7 @@ NODE_CLASS_MAPPINGS = {
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
-    "SunsetLRPromptBuilder": "✨ 落日-权威摄影-提示词自选搭配",
+    "SunsetLRPromptBuilder": "✨ 落日-权威摄影选择",
 }
 
 LR_PRESETS_FILE = LIBRARY_ROOT / "user_presets.json"
