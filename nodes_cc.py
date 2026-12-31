@@ -53,8 +53,8 @@ class LuoriCCNode:
     FUNCTION = "run"
     OUTPUT_NODE = True
     DESCRIPTION = (
-        f"CC 灵感库（{_TOTAL} 条带缩略图，CivitAI 动漫/插画/真人/擦边/露骨五类）：已去 lora 标签、同词只留一图、剔除无词与坏图；"
-        "支持按来源库与 CivitAI 官方分级筛选，随机或自选。"
+        f"CC 灵感库（{_TOTAL} 条带缩略图，CivitAI 动漫/插画/真人/擦边/露骨/porn大师六类）：已去 lora 标签与网址、同词只留一图、剔除无词与坏图；"
+        "支持按来源库与 CivitAI 官方分级筛选（porn大师 额外支持题材分类筛选），随机或自选。"
     )
 
     RETURN_TYPES = ("STRING",)
@@ -63,11 +63,13 @@ class LuoriCCNode:
     @classmethod
     def INPUT_TYPES(cls):
         libs, levels, total = _LIBS, _LEVELS, _TOTAL
+        subcats = []
         try:
             f = LIB.facets()
             libs = ["全部"] + list(f["libs"])
             levels = ["全部"] + list(f["levels"])
             total = max(1, int(f["total"]))
+            subcats = list((f.get("lib_subcats") or {}).get("porn大师") or [])
         except Exception as e:
             print(f"[落日-CC灵感库] INPUT_TYPES 读取最新词库失败，沿用启动缓存：{e}")
         return {
@@ -94,21 +96,31 @@ class LuoriCCNode:
                     "default": True, "label_on": "触发词生效", "label_off": "触发词关闭",
                     "tooltip": "写了触发词也要打开这个开关才会拼到最前面",
                 }),
-            }
+            },
+            "optional": {
+                "subcat": (["全部"] + [s for s in subcats if s != "全部"], {
+                    "default": "全部",
+                    "tooltip": "题材分类（porn大师 专属：常规 / 触手 / 史莱姆 / 魔物 / 重口异变）；全部=不限制",
+                }),
+            },
         }
 
-    def run(self, library, level, mode, seed, index, trigger="", trigger_on=True):
+    def run(self, library, level, mode, seed, index, trigger="", trigger_on=True, subcat="全部"):
         snap = LIB.snapshot()
         total = len(snap[0])
         if total <= 0:
             return {"ui": {"index": [0], "info": ["提示词库为空"]}, "result": ("",)}
 
         fell_back = False
+        relax_level = False
         if mode == "自选":
             k = max(0, min(total - 1, _to_int(index, 1) - 1))
             label = "自选"
         else:
-            pool = LIB.query(library, level, snap=snap)
+            pool = LIB.query(library, level, snap=snap, subcat=subcat)
+            if not pool and library == "porn大师" and subcat and subcat != "全部" and level and level != "全部":
+                pool = LIB.query(library, "全部", snap=snap, subcat=subcat)
+                relax_level = bool(pool)
             if not pool:
                 pool = list(range(total))
                 fell_back = True
@@ -122,7 +134,11 @@ class LuoriCCNode:
             text = f"{trg}, {text}"
 
         info = f"#{m['i']} · {m['lib']} · {m.get('level', 'None')}"
-        if fell_back:
+        if m.get("cat"):
+            info += f" · {'18禁' if m['cat'] == '常规' else m['cat']}"
+        if relax_level:
+            info += "（该分级无此题材，已放宽分级仍在此题材内抽）"
+        elif fell_back:
             info += "（筛选无匹配，已回退全库）"
         print(f"[落日-CC灵感库] {label} seed={seed} -> {info}")
         return {

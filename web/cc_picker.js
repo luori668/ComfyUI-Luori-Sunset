@@ -21,10 +21,23 @@ const LEVEL_COLOR = {
   "X": "#FB7185",
 };
 
+const SUBCAT_COLOR = {
+  "触手": "#F472B6",
+  "史莱姆": "#4ADE80",
+  "魔物": "#C084FC",
+  "重口异变": "#F87171",
+  "常规": "#FF3B30",
+};
+
+function subcatLabel(s) {
+  return s === "常规" ? "18禁" : s;
+}
+
 const state = {
   node: null,
   lib: "全部",
   level: "全部",
+  subcat: "全部",
   q: "",
   offset: 0,
   total: 0,
@@ -118,11 +131,18 @@ function injectCSS() {
     ".ccp-n-browse:hover{filter:brightness(1.15)}",
     ".ccp-n-cap{font-size:10.5px;color:#C7A893;margin:4px 2px 5px;letter-spacing:.03em}",
     ".ccp-libs{display:grid;grid-template-columns:repeat(3,1fr);gap:5px;margin-bottom:4px}",
+    ".ccp-libs .ccp-lib:first-child{grid-column:1 / -1}",
     ".ccp-lib{height:28px;border-radius:7px;cursor:pointer;font-size:11.5px;color:#EBD6C8;background:rgba(38,22,18,.8);border:1px solid rgba(251,146,60,.18);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:0 6px}",
     ".ccp-lib.on{color:#fff;font-weight:700;background:linear-gradient(135deg,rgba(234,88,12,.88),rgba(225,29,72,.88));border-color:rgba(251,146,60,.65)}",
     ".ccp-levels{display:grid;grid-template-columns:repeat(5,1fr);gap:4px;margin-bottom:4px}",
     ".ccp-lvl{height:27px;border-radius:6px;cursor:pointer;font-size:10px;background:rgba(20,18,28,.85);border:1px solid rgba(255,255,255,.12);padding:0 2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}",
     ".ccp-lvl.on{font-weight:700;color:#111827 !important;background:#FDBA74 !important;border-color:#FB923C !important}",
+    ".ccp-cats{display:flex;flex-wrap:wrap;gap:4px;margin:2px 0 6px}",
+    ".ccp-cat{height:23px;border-radius:6px;cursor:pointer;font-size:10.5px;background:rgba(28,18,30,.9);border:1px solid rgba(251,146,60,.22);padding:0 7px;color:#EBD6C8}",
+    ".ccp-cat.on{font-weight:700;color:#fff !important;background:linear-gradient(135deg,#EA580C,#E11D48) !important;border-color:rgba(251,146,60,.65)}",
+    ".ccp-cat.ccp-red18{color:#FF3B30 !important;font-weight:700;border-color:rgba(255,59,48,.45)}",
+    ".ccp-cat.ccp-red18.on{color:#fff !important;border-color:#FF3B30 !important;box-shadow:0 0 0 1px #FF3B30 inset}",
+    ".ccp-card .catb{position:absolute;z-index:2;bottom:24px;left:5px;background:rgba(20,10,20,.85);font-size:10px;padding:1px 5px;border-radius:5px;font-weight:700;pointer-events:none}",
     ".ccp-modes{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-top:4px}",
     ".ccp-mode{height:30px;border-radius:8px;cursor:pointer;font-size:11px;color:#EBD6C8;background:rgba(28,20,24,.85);border:1px solid rgba(251,146,60,.2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding:0 6px}",
     ".ccp-mode.on{color:#fff;font-weight:700;background:linear-gradient(135deg,#EA580C,#E11D48);border-color:rgba(251,146,60,.6)}",
@@ -192,6 +212,26 @@ function fillSelect(sel, values, current) {
   state[sel.dataset.k] = sel.value;
 }
 
+function fillSubSelect(sel, subcats, current) {
+  const values = ["全部", ...subcats.filter((s) => s !== "全部")];
+  sel.innerHTML = "";
+  for (const v of values) {
+    const o = document.createElement("option");
+    o.value = v;
+    o.textContent = v === "全部" ? "全部题材" : `${subcatLabel(v)}（${state.facets?.lib_subcat_counts?.["porn大师"]?.[v]?.["全部"] || 0}）`;
+    if (v === "常规") o.style.color = "#FF3B30";
+    sel.appendChild(o);
+  }
+  sel.value = values.includes(current) ? current : "全部";
+  state.subcat = sel.value;
+}
+
+function syncSubcatWrapVisibility() {
+  const wrapEl = $(".ccp-subcat-wrap");
+  if (!wrapEl) return;
+  wrapEl.style.display = state.lib === "porn大师" ? "" : "none";
+}
+
 async function loadFacets(force = false) {
   if (state.facets && !force) return state.facets;
   const r = await api.fetchApi(`${API_BASE}/info`);
@@ -218,6 +258,7 @@ function buildModal() {
     '<div class="ccp-filters">',
     '<label>来源库 <select data-k="lib"></select></label>',
     '<label>官方分级 <select data-k="level"></select></label>',
+    '<label class="ccp-subcat-wrap" style="display:none">题材分类 <select data-k="subcat"></select></label>',
     '<span class="ccp-hint">单击选中 · 双击直接用 · Esc 关闭 · 已去 lora 标签</span>',
     '</div>',
     '<div class="ccp-body">',
@@ -253,6 +294,12 @@ function buildModal() {
 
   $('select[data-k="lib"]', wrap).addEventListener("change", (e) => {
     state.lib = e.target.value;
+    fillSubSelect($('select[data-k="subcat"]', wrap), (state.facets?.lib_subcats?.[state.lib]) || [], "全部");
+    syncSubcatWrapVisibility();
+    reload();
+  });
+  $('select[data-k="subcat"]', wrap).addEventListener("change", (e) => {
+    state.subcat = e.target.value;
     reload();
   });
   $('select[data-k="level"]', wrap).addEventListener("change", (e) => {
@@ -324,9 +371,15 @@ function cardEl(item) {
     lv.style.color = LEVEL_COLOR[item.level] || "#fff";
     d.append(lv);
   }
+  if (item.cat) {
+    const cb = mk("span", "catb", subcatLabel(item.cat));
+    cb.style.color = SUBCAT_COLOR[item.cat] || "#FDBA74";
+    cb.title = `题材分类：${subcatLabel(item.cat)}`;
+    d.append(cb);
+  }
   const capText = item.model ? `${item.lib} · ${item.model}` : item.lib;
   const t = mk("div", "cap", capText);
-  t.title = `${item.lib} · ${LEVEL_LABEL[item.level] || item.level} · ${item.model || "未知基模"}`;
+  t.title = `${item.lib}${item.cat ? " · " + subcatLabel(item.cat) : ""} · ${LEVEL_LABEL[item.level] || item.level} · ${item.model || "未知基模"}`;
   d.append(t);
   d.addEventListener("click", () => selectItem(item, d));
   d.addEventListener("dblclick", () => {
@@ -371,7 +424,9 @@ async function loadMore() {
   let failed = false;
   try {
     const p = new URLSearchParams({
-      lib: state.lib, level: state.level, q: state.q,
+      lib: state.lib, level: state.level,
+      subcat: state.lib === "porn大师" ? (state.subcat || "全部") : "全部",
+      q: state.q,
       offset: String(startOffset), limit: String(PAGE),
     });
     const r = await api.fetchApi(`${API_BASE}/list?` + p.toString());
@@ -467,7 +522,16 @@ async function selectItem(item, el) {
   const big = $(".ccp-big");
   if (big) big.src = api.apiURL(item.thumb);
   const meta = $(".ccp-meta");
-  if (meta) meta.textContent = `#${item.i} · ${item.lib} · ${LEVEL_LABEL[item.level] || item.level}\n原图 ${item.w}×${item.h} · 基模：${item.model || "未知"}`;
+  if (meta) {
+    meta.textContent = `#${item.i} · ${item.lib}`;
+    if (item.cat) {
+      meta.append(" · ");
+      const cs = mk("span", "", subcatLabel(item.cat));
+      if (item.cat === "常规") cs.style.color = "#FF3B30";
+      meta.append(cs);
+    }
+    meta.append(` · ${LEVEL_LABEL[item.level] || item.level}\n原图 ${item.w}×${item.h} · 基模：${item.model || "未知"}`);
+  }
   renderSelectedPrompt();
 
   const ok = await fetchFullPrompt(seq);
@@ -527,6 +591,9 @@ async function openPicker(node) {
   const curLevel = widgetOf(node, "level")?.value || "全部";
   fillSelect($('select[data-k="lib"]'), ["全部", ...(f.libs || [])], curLib);
   fillSelect($('select[data-k="level"]'), ["全部", ...(f.levels || [])], curLevel);
+  const curSub = curLib === "porn大师" ? (widgetOf(node, "subcat")?.value || "全部") : "全部";
+  fillSubSelect($('select[data-k="subcat"]'), (f.lib_subcats && f.lib_subcats[curLib]) || [], curSub);
+  syncSubcatWrapVisibility();
 
   await reload();
   if (state._openSeq !== openSeq || state.node !== node || !isNodeAlive(node)) return;
@@ -556,6 +623,8 @@ function buildNodePanel(node) {
 
   const libBox = mk("div", "ccp-libs");
   const lvlBox = mk("div", "ccp-levels");
+  const catCap = mk("div", "ccp-n-cap", "题材分类（porn大师专属 · 仅影响随机模式）");
+  const catBox = mk("div", "ccp-cats");
 
   const mRand = mk("button", "ccp-mode", "∞ 随机");
   const mPick = mk("button", "ccp-mode", "📌 自选");
@@ -590,6 +659,8 @@ function buildNodePanel(node) {
     libBox,
     mk("div", "ccp-n-cap", "官方分级（仅影响随机模式）"),
     lvlBox,
+    catCap,
+    catBox,
     modeBar,
     mk("div", "ccp-n-cap", "触发词 / TRIGGER（默认拼最前，可关）"),
     trgRow,
@@ -655,6 +726,44 @@ function buildNodePanel(node) {
     return facets.lib_level_counts?.[lib]?.[level] || 0;
   }
 
+  function subPoolCount(subName) {
+    const lv = widgetOf(node, "level")?.value || "全部";
+    if (subName === "全部") return poolCountFor("porn大师", lv);
+    return facets?.lib_subcat_counts?.["porn大师"]?.[subName]?.[lv] ?? 0;
+  }
+
+  function paintCats() {
+    const lb = widgetOf(node, "library")?.value || "全部";
+    const show = lb === "porn大师";
+    catCap.style.display = show ? "" : "none";
+    catBox.style.display = show ? "flex" : "none";
+    if (!show || !facets) return;
+    const subs = facets.lib_subcats?.["porn大师"] || [];
+    const rawSub = widgetOf(node, "subcat")?.value || "全部";
+    const cur = rawSub === "全部" || subs.includes(rawSub) ? rawSub : "全部";
+    catBox.innerHTML = "";
+    for (const s of ["全部", ...subs]) {
+      const n = subPoolCount(s);
+      const lbl = s === "全部" ? "全部题材" : subcatLabel(s);
+      const b = mk("button", s === "常规" ? "ccp-cat ccp-red18" : "ccp-cat", `${lbl}(${n})`);
+      if (s !== "全部" && n === 0) {
+        const subAllN = facets.lib_subcat_counts?.["porn大师"]?.[s]?.["全部"] ?? 0;
+        b.title = `porn大师 · 「${subcatLabel(s)}」在当前分级下为 0 条；生成时将自动放宽分级，仍只从「${subcatLabel(s)}」的 ${subAllN} 条里抽`;
+      } else {
+        b.title = `porn大师 · 题材「${lbl}」在当前分级下有 ${n} 条（仅影响随机模式）`;
+      }
+      if (s !== "全部" && SUBCAT_COLOR[s]) b.style.color = s === cur ? "#fff" : SUBCAT_COLOR[s];
+      if (s === cur) b.classList.add("on");
+      b.onclick = () => {
+        setWidget(node, "subcat", s);
+        paintCats();
+        paintMode();
+        relayout();
+      };
+      catBox.append(b);
+    }
+  }
+
   function paintLibs() {
     if (!facets) return;
     const cur = widgetOf(node, "library")?.value || "全部";
@@ -668,9 +777,14 @@ function buildNodePanel(node) {
       if (name === cur) b.classList.add("on");
       b.onclick = () => {
         setWidget(node, "library", name);
+        if (name !== "porn大师" && widgetOf(node, "subcat") && widgetOf(node, "subcat").value !== "全部") {
+          setWidget(node, "subcat", "全部");
+        }
         paintLibs();
         paintLevels();
+        paintCats();
         paintMode();
+        relayout();
       };
       libBox.append(b);
     }
@@ -693,6 +807,7 @@ function buildNodePanel(node) {
       b.onclick = () => {
         setWidget(node, "level", name);
         paintLevels();
+        paintCats();
         paintMode();
       };
       lvlBox.append(b);
@@ -704,12 +819,21 @@ function buildNodePanel(node) {
     const idx = widgetOf(node, "index")?.value || 1;
     const lb = widgetOf(node, "library")?.value || "全部";
     const lv = widgetOf(node, "level")?.value || "全部";
-    const poolN = poolCountFor(lb, lv);
-    const scope = lv !== "全部" ? `${lb}·${lv}` : lb;
+    const sub = lb === "porn大师" ? (widgetOf(node, "subcat")?.value || "全部") : "全部";
+    const poolN = (sub !== "全部" && facets?.lib_subcat_counts?.[lb]?.[sub]) ? (facets.lib_subcat_counts[lb][sub]?.[lv] ?? 0) : poolCountFor(lb, lv);
+    let scope = lv !== "全部" ? `${lb}·${lv}` : lb;
+    if (sub !== "全部") scope += `·${sub}`;
     const picked = m === "自选";
     mRand.classList.toggle("on", !picked);
     mPick.classList.toggle("on", picked);
-    mRand.textContent = poolN === null ? `∞ 随机 · ${scope}` : (poolN === 0 ? "⚠ 0 条（回退全库）" : `∞ 随机（${poolN} 条）`);
+    const subAllN = (sub !== "全部" && facets?.lib_subcat_counts?.[lb]?.[sub]) ? (facets.lib_subcat_counts[lb][sub]?.["全部"] ?? 0) : 0;
+    if (poolN === 0 && sub !== "全部" && subAllN > 0) {
+      mRand.textContent = `⚠ 分级0条·不限级抽(${subAllN}条)`;
+      mRand.title = `当前分级下「${subcatLabel(sub)}」为 0 条；生成时自动放宽分级，只从「${subcatLabel(sub)}」全部 ${subAllN} 条里抽（仍只影响随机模式）`;
+    } else {
+      mRand.textContent = poolN === null ? `∞ 随机 · ${scope}` : (poolN === 0 ? "⚠ 0 条（回退全库）" : `∞ 随机（${poolN} 条）`);
+      mRand.title = "";
+    }
     mPick.textContent = `📌 自选 #${idx}`;
     if (picked && Number(idx) > 0) setPreview(idx);
   }
@@ -839,6 +963,7 @@ function buildNodePanel(node) {
     wrap,
     paintLibs,
     paintLevels,
+    paintCats,
     paintMode,
     paintSeed,
     paintLock,
@@ -851,6 +976,7 @@ function buildNodePanel(node) {
     sync() {
       paintLibs();
       paintLevels();
+      paintCats();
       paintMode();
       paintSeed();
       paintLock();
@@ -878,6 +1004,8 @@ function buildNodePanel(node) {
       if (lw && lw.value !== "全部" && !f.libs.includes(lw.value)) lw.value = "全部";
       const lv = widgetOf(node, "level");
       if (lv && lv.value !== "全部" && !f.levels.includes(lv.value)) lv.value = "全部";
+      const sw = widgetOf(node, "subcat");
+      if (sw && sw.value !== "全部" && !(f.lib_subcats?.["porn大师"] || []).includes(sw.value)) sw.value = "全部";
       const iw = widgetOf(node, "index");
       if (iw && Number(iw.value) > f.total) iw.value = f.total;
       panelSyncAll();
@@ -888,6 +1016,7 @@ function buildNodePanel(node) {
   function panelSyncAll() {
     paintLibs();
     paintLevels();
+    paintCats();
     paintMode();
     paintSeed();
     paintLock();
@@ -984,7 +1113,7 @@ app.registerExtension({
       const r = onNodeCreated ? onNodeCreated.apply(this, arguments) : undefined;
       const node = this;
 
-      for (const n of ["library", "level", "mode", "index", "trigger", "trigger_on", "seed", "control_after_generate"]) {
+      for (const n of ["library", "level", "mode", "index", "trigger", "trigger_on", "seed", "control_after_generate", "subcat"]) {
         const w = widgetOf(node, n);
         if (!w) continue;
         w.hidden = true;
@@ -995,8 +1124,9 @@ app.registerExtension({
       const panel = buildNodePanel(node);
       node.__ccpPanel = panel;
       const syncByWidget = {
-        library: () => { panel.paintLibs(); panel.paintLevels(); panel.paintMode(); },
-        level: () => { panel.paintLevels(); panel.paintMode(); },
+        library: () => { panel.paintLibs(); panel.paintLevels(); panel.paintCats(); panel.paintMode(); },
+        level: () => { panel.paintLevels(); panel.paintCats(); panel.paintMode(); },
+        subcat: () => { panel.paintCats(); panel.paintMode(); },
         mode: () => panel.paintMode(),
         index: () => { panel.paintMode(); panel.setPreview(Number(widgetOf(node, "index")?.value || 0)); },
         trigger: () => panel.paintTrg(),

@@ -39,7 +39,7 @@ SPDX-License-Identifier: GPL-3.0-or-later
   web/gallery_page/        落日图库页面（index.html / gallery.css / gallery.js）
   data/                    全部词库数据文件与缩略图（krea2 / lr / shared / zimage / photoset / anima / cc），
                            含 data/lr/ 下 9 个 JSON 及 data/photoset/、data/anima/、data/cc/ 下的 prompts.jsonl、meta.json、thumbs/；
-                           其中 data/cc/ 整理自 CivitAI 公开作品提示词（@xiarimu、@leicasennheiser、@SHM_AI、@cloudseaside、@Akusam、@haotian236），
+                           其中 data/cc/ 整理自 CivitAI 公开作品提示词（@xiarimu、@leicasennheiser、@SHM_AI、@cloudseaside、@Akusam、@haotian236、@iamddtla），
                            缩略图版权归原作者，整理与编排成果归 luori668；其余词库均为 luori668 私人所有
   README.md / pyproject.toml / LICENSE / NOTICE
 

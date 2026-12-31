@@ -258,6 +258,7 @@ try:
             snap = CC_LIB.snapshot()
             pool = CC_LIB.query(
                 q.get("lib") or "全部", q.get("level") or "全部", q.get("q", ""), snap=snap,
+                subcat=q.get("subcat") or "全部",
             )
             items = []
             for k in pool[offset:offset + limit]:
@@ -265,6 +266,7 @@ try:
                 items.append({
                     "i": m["i"],
                     "lib": m["lib"],
+                    "cat": m.get("cat", ""),
                     "level": m.get("level", "None"),
                     "model": m.get("model", ""),
                     "w": m.get("w", 0),
@@ -295,6 +297,7 @@ try:
             return 200, {
                 "i": m["i"],
                 "lib": m["lib"],
+                "cat": m.get("cat", ""),
                 "level": m.get("level", "None"),
                 "model": m.get("model", ""),
                 "w": m.get("w", 0),

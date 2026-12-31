@@ -12,8 +12,9 @@ import threading
 import time
 
 DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "cc")
-LIB_ORDER = ["动漫类", "插画类", "真人类", "擦边类", "露骨类"]
+LIB_ORDER = ["动漫类", "插画类", "真人类", "擦边类", "露骨类", "porn大师"]
 LEVEL_ORDER = ["None", "Soft", "Mature", "X"]
+SUBCAT_ORDER = {"porn大师": ["常规", "触手", "史莱姆", "魔物", "重口异变"]}
 
 
 class CcLibrary:
@@ -105,6 +106,7 @@ class CcLibrary:
                 lib_counts = {}
                 level_counts = {}
                 lib_level_counts = {}
+                lib_subcat_counts = {}
                 for m in self._snap[0]:
                     lb = m["lib"]
                     lv = m.get("level", "None")
@@ -112,6 +114,21 @@ class CcLibrary:
                     level_counts[lv] = level_counts.get(lv, 0) + 1
                     lib_level_counts.setdefault(lb, {})
                     lib_level_counts[lb][lv] = lib_level_counts[lb].get(lv, 0) + 1
+                    cat = m.get("cat")
+                    if cat:
+                        cmap = lib_subcat_counts.setdefault(lb, {}).setdefault(cat, {})
+                        cmap[lv] = cmap.get(lv, 0) + 1
+                        cmap["全部"] = cmap.get("全部", 0) + 1
+                for _cm in lib_subcat_counts.values():
+                    for _m2 in _cm.values():
+                        for _lv0 in LEVEL_ORDER:
+                            _m2.setdefault(_lv0, 0)
+                lib_subcats = {}
+                for lb, cmap in lib_subcat_counts.items():
+                    pref = SUBCAT_ORDER.get(lb, [])
+                    ordered = [s for s in pref if s in cmap] + sorted(s for s in cmap if s not in pref)
+                    if ordered:
+                        lib_subcats[lb] = ordered
                 libs = [x for x in LIB_ORDER if lib_counts.get(x)] + sorted(k for k in lib_counts if k not in LIB_ORDER)
                 levels = [x for x in LEVEL_ORDER if level_counts.get(x)]
                 self._facets_cache = {
@@ -120,6 +137,8 @@ class CcLibrary:
                     "lib_counts": lib_counts,
                     "level_counts": level_counts,
                     "lib_level_counts": lib_level_counts,
+                    "lib_subcats": lib_subcats,
+                    "lib_subcat_counts": lib_subcat_counts,
                     "total": len(self._snap[0]),
                 }
             c = self._facets_cache
@@ -129,17 +148,22 @@ class CcLibrary:
                 "lib_counts": dict(c["lib_counts"]),
                 "level_counts": dict(c["level_counts"]),
                 "lib_level_counts": {k: dict(v) for k, v in c["lib_level_counts"].items()},
+                "lib_subcats": {k: list(v) for k, v in c["lib_subcats"].items()},
+                "lib_subcat_counts": {k: {s: dict(lvmap) for s, lvmap in v.items()} for k, v in c["lib_subcat_counts"].items()},
                 "total": c["total"],
             }
 
-    def query(self, lib="全部", level="全部", q="", snap=None):
+    def query(self, lib="全部", level="全部", q="", snap=None, subcat="全部"):
         meta, _, search_lower = (snap or self._get())[:3]
         q = (q or "").strip().lower()
+        eff_subcat = subcat if lib == "porn大师" else "全部"
         out = []
         for k, m in enumerate(meta):
             if lib and lib != "全部" and m["lib"] != lib:
                 continue
             if level and level != "全部" and m.get("level", "None") != level:
+                continue
+            if eff_subcat and eff_subcat != "全部" and m.get("cat", "") != eff_subcat:
                 continue
             if q and q not in search_lower[k]:
                 continue
