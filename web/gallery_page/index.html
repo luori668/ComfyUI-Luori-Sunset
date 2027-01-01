@@ -19,7 +19,6 @@
       <button class="navtab active" data-view="main">正式库 <b id="cntMain">0</b></button>
       <button class="navtab" data-view="staged">暂存池 <b id="cntStaged">0</b></button>
       <button class="navtab" data-view="trash">回收站 <b id="cntTrash">0</b></button>
-      <button type="button" class="navtab-action" id="btnOpenOutput" title="打开 ComfyUI 的 output 输出目录（原图保存位置）">打开 output</button>
       <span class="dir-menu-wrap">
         <button type="button" class="navtab-action" id="btnOpenGalleryDir" title="打开落日图库数据根目录（含 gallery.json 数据与 uploads 图片副本）">打开图库目录</button>
         <button type="button" class="navtab-action dir-arrow" id="btnGalleryDirArrow" title="选择图库的具体保存位置打开">▾</button>
@@ -31,6 +30,7 @@
           <button type="button" data-dir="backups">backups（图库数据自动/手动备份包）</button>
         </span>
       </span>
+      <button type="button" class="navtab-action" id="btnOpenOutput" title="打开 ComfyUI 的 output 输出目录（原图保存位置）">打开 output</button>
       <label class="switch-wrap toggle-label cmp-mode-switch" title="开启后单击卡片任意位置加入/移出对比池（最多4张），双击放大看原图，右键菜单照常可用；选好点「开始对比」">
         <input type="checkbox" id="chkCompareMode">
         <span class="slider"></span>
@@ -127,13 +127,15 @@
     <div class="grid" id="grid"></div>
     <div class="empty hidden" id="emptyState">这里还没有图片</div>
     <footer class="pager">
+      <button class="btn small" id="btnFirst" title="跳到第 1 页">首页</button>
       <button class="btn small" id="btnPrev">上一页</button>
       <span id="pageInfo">第 1 / 1 页</span>
       <button class="btn small" id="btnNext">下一页</button>
-      <select id="selSize" class="hidden">
-        <option value="36">36 / 页</option>
-        <option value="60" selected>60 / 页</option>
-        <option value="120">120 / 页</option>
+      <button class="btn small" id="btnLast" title="跳到最后一页">尾页</button>
+      <select id="selSize" title="每页显示数量">
+        <option value="24" selected>24 / 页</option>
+        <option value="48">48 / 页</option>
+        <option value="72">72 / 页</option>
       </select>
     </footer>
   </section>

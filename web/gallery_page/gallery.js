@@ -3,7 +3,7 @@ const state = {
   view: "main",
   page: 1,
   pages: 1,
-  size: 60,
+  size: 24,
   q: "",
   starOnly: false,
   dupOnly: false,
@@ -353,8 +353,10 @@ async function loadList(silent = false) {
     renderCards();
     renderSimBanner();
     $("pageInfo").textContent = `第 ${d.page} / ${d.pages} 页`;
+    $("btnFirst").disabled = d.page <= 1;
     $("btnPrev").disabled = d.page <= 1;
     $("btnNext").disabled = d.page >= d.pages;
+    $("btnLast").disabled = d.page >= d.pages;
     return d;
   } catch (e) {
     if (mySeq !== listReqSeq) return null;
@@ -586,9 +588,11 @@ $("chkNsfwBlur").addEventListener("change", async (e) => {
 });
 $("selModel").addEventListener("change", (e) => { state.model = e.target.value; state.page = 1; loadList(); });
 $("selSort").addEventListener("change", (e) => { state.sort = e.target.value; state.page = 1; loadList(); });
-$("selSize").addEventListener("change", (e) => { state.size = Number(e.target.value) || 60; state.page = 1; loadList(); });
+$("selSize").addEventListener("change", (e) => { state.size = Number(e.target.value) || 24; state.page = 1; loadList(); });
+$("btnFirst").addEventListener("click", () => { if (state.page > 1) { state.page = 1; loadList(); } });
 $("btnPrev").addEventListener("click", () => { if (state.page > 1) { state.page--; loadList(); } });
 $("btnNext").addEventListener("click", () => { if (state.page < state.pages) { state.page++; loadList(); } });
+$("btnLast").addEventListener("click", () => { if (state.page < state.pages) { state.page = state.pages; loadList(); } });
 
 function kvHTML(pairs) {
   return pairs.filter(([, v]) => v !== undefined && v !== null && v !== "")
